@@ -36,11 +36,21 @@ class MainActivity : Activity() {
         }
         SQLiteDatabase.openDatabase(f.path, null, SQLiteDatabase.OPEN_READONLY)
     }
-    private var tree: Uri? = null
+    private var tree: Uri? = null                               // folder of what is being listed or played
+    private val mainTree get() = prefs.getString("tree", null)?.let { Uri.parse(it) }
+    private val expanded = mutableSetOf<String>()               // open playlists
     private var saved = JSONObject()                            // saved words, cached for highlighting
     private val yellow = Color.parseColor("#FFD51F")            // same as the PC app: saved words
     private val blue = Color.parseColor("#6EC1FF")              // new words
-    private val levelColors = List(4) { yellow }
+    // yellow fades as a word is learned: level 1 strongest, level 4 faintest, 5 and ignored have none
+    private fun fade(n: Int) = (yellow and 0xFFFFFF) or (listOf(0x99, 0x77, 0x55, 0x33)[n - 1] shl 24)
+    private fun solid(n: Int): Int {
+        if (n >= 5) return Color.rgb(60, 66, 70)
+        val a = listOf(0x99, 0x77, 0x55, 0x33)[n - 1] / 255f
+        fun mix(from: Int, to: Int) = (from + (to - from) * a).toInt()
+        return Color.rgb(mix(Color.red(surface), Color.red(yellow)), mix(Color.green(surface), Color.green(yellow)), mix(Color.blue(surface), Color.blue(yellow)))
+    }
+    private fun levelText(o: JSONObject) = if (o.optInt("level", 1) == 0) "Ignored" else "Level ${o.optInt("level", 1)}"
     private val ptDb by lazy {
         val f = getDatabasePath("en-pt.sqlite3")
         if (!f.exists()) {
@@ -67,7 +77,7 @@ class MainActivity : Activity() {
     private var speed = 1f
     private var repeat = false
     private var list: ListView? = null
-    private var playButton: Button? = null
+    private var playIcon: ImageView? = null
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
         override fun run() { follow(); handler.postDelayed(this, 250) }
@@ -115,8 +125,8 @@ class MainActivity : Activity() {
         return out.sortedBy { d -> Regex("\\d+").replace(d.name.lowercase()) { it.value.padStart(8, '0') } }
     }
 
-    private val themes = arrayOf("Midnight", "Karaoke", "Focus")
-    private val theme get() = prefs.getInt("theme", 0)
+    private val themes = arrayOf("Midnight", "Signature", "Focus")
+    private val theme get() = prefs.getInt("theme", 1)
     private val karaoke get() = theme == 1
     private val green = Color.parseColor("#34D399")
     private val page = Color.parseColor("#111416")
@@ -136,8 +146,9 @@ class MainActivity : Activity() {
     }
 
     private fun themeDialog() {
-        AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(themes, theme) { d, i ->
-            prefs.edit().putInt("theme", i).apply()
+        val order = listOf(1, 0, 2)                              // Signature first
+        AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(order.map { themes[it] + if (it == 1) " (default)" else "" }.toTypedArray(), order.indexOf(theme)) { d, i ->
+            prefs.edit().putInt("theme", order[i]).apply()
             d.dismiss()
             recreate()
         }.show()
@@ -210,30 +221,35 @@ class MainActivity : Activity() {
 
     // newest vocabulary*.json and newest .csv in <lessons>/Terms
     private fun loadTerms() {
-        val root = tree ?: return
+        val roots = listOfNotNull(mainTree) + folders().map { Uri.parse(it) }
+        if (roots.isEmpty()) return
+        val playing = tree
         try {
-            val dir = children(DC.getTreeDocumentId(root)).firstOrNull { it.dir && it.name.equals("Terms", true) }
-            var json: Pair<String, Long>? = null
-            var csv: Pair<String, Long>? = null
+            var json: Src? = null
+            var csv: Src? = null
             val cols = arrayOf(DC.Document.COLUMN_DOCUMENT_ID, DC.Document.COLUMN_DISPLAY_NAME, DC.Document.COLUMN_LAST_MODIFIED)
-            if (dir != null) contentResolver.query(DC.buildChildDocumentsUriUsingTree(root, dir.id), cols, null, null, null)?.use {
-                while (it.moveToNext()) {
-                    val name = it.getString(1).lowercase()
-                    val file = it.getString(0) to it.getLong(2)
-                    if (name.endsWith(".json") && "vocabulary" in name && file.second >= (json?.second ?: 0L)) json = file
-                    if (name.endsWith(".csv") && file.second >= (csv?.second ?: 0L)) csv = file
+            for (root in roots) {
+                tree = root
+                val dir = dirNamed(children(DC.getTreeDocumentId(root)), "terms") ?: continue
+                contentResolver.query(DC.buildChildDocumentsUriUsingTree(root, dir.id), cols, null, null, null)?.use {
+                    while (it.moveToNext()) {
+                        val name = it.getString(1).lowercase()
+                        val file = Src(root, it.getString(0), it.getLong(2))
+                        if (name.endsWith(".json") && "vocabulary" in name && file.at >= (json?.at ?: 0L)) json = file
+                        if (name.endsWith(".csv") && file.at >= (csv?.at ?: 0L)) csv = file
+                    }
                 }
             }
-            val now = "$root $json $csv"
+            val now = "${roots.size} ${json?.id}${json?.at} ${csv?.id}${csv?.at}"
             if (now == stamp) return
-            fun read(id: String) = contentResolver.openInputStream(DC.buildDocumentUriUsingTree(root, id))!!
+            fun read(f: Src) = contentResolver.openInputStream(DC.buildDocumentUriUsingTree(f.tree, f.id))!!
                 .bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
             val words = JSONObject()
             var at = 0L
             val found = mutableListOf<Term>()
             json?.let { f ->
-                val o = JSONObject(read(f.first))
-                at = o.optString("exportedAt").toLongOrNull() ?: f.second
+                val o = JSONObject(read(f))
+                at = o.optString("exportedAt").toLongOrNull() ?: f.at
                 val list = o.getJSONArray("vocabulary")
                 for (i in 0 until list.length()) {
                     val v = list.getJSONObject(i)
@@ -245,7 +261,7 @@ class MainActivity : Activity() {
                 }
             }
             csv?.let { f ->
-                val rows = read(f.first).lines().filter { it.isNotBlank() }.map { csvRow(it) }
+                val rows = read(f).lines().filter { it.isNotBlank() }.map { csvRow(it) }
                 val head = rows.firstOrNull()?.map { norm(it) } ?: return@let
                 fun col(r: List<String>, n: String) = r.getOrNull(head.indexOf(n)) ?: ""
                 for (r in rows.drop(1)) {
@@ -258,6 +274,7 @@ class MainActivity : Activity() {
             terms = found.filter { it.parts.size > 1 }.groupBy { it.parts[0] }
             saved = merged()
         } catch (e: Exception) { toast("Terms files: ${e.message}") }
+        finally { tree = playing }
     }
 
     private fun csvRow(line: String): List<String> {
@@ -321,7 +338,7 @@ class MainActivity : Activity() {
         val t = wordRegex.findAll(text).toList()
         for ((term, at) in matches(text)) {
             val level = (saved.optJSONObject(term.parts.joinToString(" ")) ?: saved.optJSONObject(term.lemma))?.optInt("level", 1)
-            val color = if (level == null) blue else if (level < 5) yellow else continue
+            val color = if (level == null) blue else if (level in 1..4) (yellow and 0xFFFFFF) or ((0xFF - (level - 1) * 0x33) shl 24) else continue
             var from = 0
             for (k in at.indices) if (k == at.lastIndex || at[k + 1] != at[k] + 1) {
                 s.setSpan(Under(color), base + t[at[from]].range.first, base + t[at[k]].range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -383,31 +400,38 @@ class MainActivity : Activity() {
             .filter { it.isNotBlank() }.distinct().joinToString("\n")
         val box = column().apply {
             background = round(surface).apply { setStroke(dp(1), blue) }
-            setPadding(dp(12), dp(8), dp(12), dp(10))
+            setPadding(dp(14), dp(12), dp(14), dp(14))
         }
-        box.addView(row(label(shown, 17f, ink).apply { typeface = Typeface.DEFAULT_BOLD },
+        box.addView(row(label(shown, 21f, ink).apply { typeface = Typeface.DEFAULT_BOLD },
             label("✕", 18f, muted).apply { gravity = Gravity.END; setOnClickListener { clearSelection() } }))
-        box.addView(label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 14f, ink).apply {
-            maxLines = 6; ellipsize = TextUtils.TruncateAt.END; setPadding(0, dp(4), 0, dp(8))
-        })
+        val width = resources.displayMetrics.widthPixels - dp(24)
+        val meaningView = label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 16f, ink).apply { setPadding(0, dp(6), 0, dp(12)) }
+        meaningView.measure(View.MeasureSpec.makeMeasureSpec(width - dp(24), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val tall = (resources.displayMetrics.heightPixels * 0.34f).toInt()
+        box.addView(ScrollView(this).apply { addView(meaningView) }, LinearLayout.LayoutParams(-1, meaningView.measuredHeight.coerceIn(dp(110), tall)))
+        fun save(n: Int) {
+            put("words", key, JSONObject().put("def", old?.optString("def")?.ifBlank { null } ?: meaning).put("level", n)
+                .put("lesson", this@MainActivity.key).put("at", System.currentTimeMillis()))
+            saved = merged()
+            clearSelection()
+            toast(if (n == 0) "Ignored “$key”" else "Saved “$key” at level $n")
+        }
         box.addView(row(*(1..5).map { n ->
-            label(if (old?.optInt("level", 1) == n) "$n ✓" else "$n", 15f, Color.BLACK).apply {
-                gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(10))
-                background = round(if (n < 5) yellow else Color.LTGRAY, 8)
-                setOnClickListener {
-                    put("words", key, JSONObject().put("def", old?.optString("def")?.ifBlank { null } ?: meaning).put("level", n)
-                        .put("lesson", this@MainActivity.key).put("at", System.currentTimeMillis()))
-                    saved = merged()
-                    clearSelection()
-                    toast("Saved “$key” at level $n")
-                }
+            label(if (old?.optInt("level", 1) == n) "$n ✓" else "$n", 17f, if (n <= 2) Color.BLACK else ink).apply {
+                gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16))
+                background = round(solid(n), 10)
+                setOnClickListener { save(n) }
             }
         }.toTypedArray()))
+        box.addView(label(if (old?.optInt("level", 1) == 0) "Ignored ✓" else "Ignore", 15f, muted).apply {
+            gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12))
+            background = round(page, 10).apply { setStroke(dp(1), edge) }
+            setOnClickListener { save(0) }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         val phraseHere = if (selFrom == selTo) matches(lines[selLine].text).firstOrNull { selFrom in it.second }?.first else null
         if (phraseHere != null) box.addView(label("Phrase: ${phraseHere.parts.joinToString(" ")} ›", 14f, blue).apply {
             setPadding(0, dp(10), 0, dp(4)); setOnClickListener { selectPhrase(view, offset) }
         })
-        val width = resources.displayMetrics.widthPixels - dp(24)
         box.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
         val layout = view.layout ?: return
         val line = layout.getLineForOffset(offset)
@@ -418,37 +442,51 @@ class MainActivity : Activity() {
         tip = PopupWindow(box, width, -2).apply { showAtLocation(window.decorView, Gravity.NO_GRAVITY, dp(12), maxOf(y, dp(8))) }
     }
 
+    private class Src(val tree: Uri, val id: String, val at: Long)
+    private val reserved = listOf("terms", "audios", "audio", "textfiles", "textfile", "text", "texts", "subtitles", "transcripts")
+
+    private fun plain(n: String) = n.lowercase().filter { it.isLetterOrDigit() }
+
+    private fun dirNamed(kids: List<Doc>, vararg names: String) = kids.firstOrNull { it.dir && plain(it.name) in names }
+
+    // Folder/Audios + Folder/Text-files; folders without Audios keep MP3s and text side by side
+    private fun layout(folderId: String): Pair<List<Doc>, List<Doc>> {
+        val kids = children(folderId)
+        val textDirs = kids.filter { it.dir && plain(it.name) in listOf("textfiles", "textfile", "text", "texts", "subtitles", "transcripts") }
+        val texts = kids.filter { !it.dir } + textDirs.flatMap { children(it.id) }
+        val audios = dirNamed(kids, "audios", "audio") ?: return kids.filter { !it.dir && it.name.endsWith(".mp3", true) } to texts
+        return children(audios.id).filter { !it.dir && it.name.endsWith(".mp3", true) } to texts
+    }
+
     private fun browse() {
+        tree = mainTree
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
-        val title = listOf("Home", "Playlist", "Vocabulary", "Settings")[tab]
+        val title = listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
         when (tab) {
             0 -> home(body)
             1 -> playlist(body)
             2 -> vocabulary(body)
+            3 -> stats(body)
             else -> {
                 card(body, R.drawable.ic_vocab, "Import", "Merge a backup file", "Import") {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), 3)
                 }
-                card(body, R.drawable.ic_vocab, "Export", "Words, positions, playlist", "Export") {
-                    startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json")
-                        .putExtra(Intent.EXTRA_TITLE, "lore-player-backup.json"), 2)
-                }
-                card(body, R.drawable.ic_cap, "Folder", "Your lessons folder", "Change") {
-                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
-                }
+                card(body, R.drawable.ic_vocab, "Export", "Data or stats", "Export") { exportDialog() }
+                card(body, R.drawable.ic_cap, "Folder",
+                    if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "Change") { folderDialog() }
                 card(body, R.drawable.ic_settings, "Font Style", "Size, font, spacing", "Edit") { fontDialog() }
                 card(body, R.drawable.ic_settings, "Theme", themes[theme], "Change") { themeDialog() }
-                body.addView(label("v13", 12f, muted))
+                body.addView(label("v24", 12f, muted))
             }
         }
         val root = column()
         root.addView(label(title, 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(dp(18), dp(18), dp(18), dp(8)) })
         root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
-        val icons = listOf(R.drawable.ic_home, R.drawable.ic_playlist, R.drawable.ic_vocab, R.drawable.ic_settings)
+        val icons = listOf(R.drawable.ic_home, R.drawable.ic_playlist, R.drawable.ic_vocab, R.drawable.ic_stats, R.drawable.ic_settings)
         root.addView(row(*icons.mapIndexed { i, res ->
             column().apply {
-                contentDescription = listOf("Home", "Playlist", "Vocabulary", "Settings")[i]
+                contentDescription = listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[i]
                 gravity = Gravity.CENTER_HORIZONTAL
                 addView(icon(res, if (i == tab) green else muted), LinearLayout.LayoutParams(dp(22), dp(22)).apply {
                     topMargin = dp(16); bottomMargin = dp(16)
@@ -470,41 +508,202 @@ class MainActivity : Activity() {
             return
         }
         prefs.obj("last").optJSONObject("item")?.let { e ->
-            card(body, R.drawable.ic_mic, e.getString("name").dropLast(4), "Last played", "Continue") { openSaved(e, false) }
+            card(body, R.drawable.ic_mic, e.getString("name").dropLast(4), "Last played", "Continue") { openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists") }
         }
         if (stack.size > 1) card(body, R.drawable.ic_cap, stack.last().second, "Go up one folder", "Back") {
             stack.removeAt(stack.lastIndex); browse()
         }
         val folder = stack.toList()
-        for (d in children(folder.last().first)) {
-            if (d.dir && d.name.equals("Terms", true)) continue
+        val here = layout(folder.last().first).first
+        for (d in children(folder.last().first).filter { it.dir && plain(it.name) !in reserved } + here) {
             if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "Open") { stack.add(d.id to d.name); browse() }
-            else if (d.name.endsWith(".mp3", true)) lessonCard(body, path(folder, d.name), d.name, {
-                put("playlist", path(folder, d.name), entry(d, folder))
-                toast("Added to playlist")
-            }) { fromPlaylist = false; lesson(d, folder) }
+            else lessonCard(body, path(folder, d.name), d.name, {            }) { fromPlaylist = false; lesson(d, folder) }
         }
     }
 
     private fun path(folder: List<Pair<String, String>>, name: String) = (folder.drop(1).map { it.second } + name).joinToString("/")
     private fun entry(d: Doc, folder: List<Pair<String, String>>) = JSONObject().put("id", d.id).put("name", d.name)
+        .put("tree", tree.toString())
         .put("folder", JSONArray(folder.map { JSONArray(listOf(it.first, it.second)) })).put("at", System.currentTimeMillis())
 
     private fun openSaved(e: JSONObject, queued: Boolean) {
         val f = e.getJSONArray("folder")
         fromPlaylist = queued
+        tree = e.optString("tree").let { if (it.isEmpty() || it == "null") mainTree else Uri.parse(it) }
         lesson(Doc(e.getString("id"), e.getString("name"), false),
             (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) })
     }
 
-    private fun queue() = prefs.obj("playlist").let { q -> q.keys().asSequence().toList().sortedBy { q.getJSONObject(it).optLong("at") } }
+    private fun folders() = JSONArray(prefs.getString("folders", "[]")).let { a -> (0 until a.length()).map { a.getString(it) } }
+
+    private var exportStats = false
+
+    private fun exportDialog() {
+        AlertDialog.Builder(this).setTitle("Export")
+            .setItems(arrayOf("Data  (words and positions)", "Stats  (time and lessons)")) { _, i ->
+                exportStats = i == 1
+                val name = if (i == 1) "lore-player-stats-${dayFormat.format(java.util.Date())}.json" else "lore-player-data.json"
+                startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json")
+                    .putExtra(Intent.EXTRA_TITLE, name), 2)
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun statsFile(): JSONObject {
+        flushStats()
+        val all = prefs.obj("stats")
+        var ms = 0L
+        var lessons = 0
+        for (k in all.keys()) { ms += all.getJSONObject(k).optLong("ms"); lessons += all.getJSONObject(k).optJSONArray("done")?.length() ?: 0 }
+        return JSONObject().put("format", "lore-player-stats")
+            .put("summary", JSONObject().put("totalMinutes", ms / 60000).put("lessonsCompleted", lessons))
+            .put("stats", all)                                  // per day: ms listened and the lessons finished
+    }
+
+    private fun addFolder() = startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 4)
+
+    private fun folderDialog() {
+        AlertDialog.Builder(this).setTitle("Folder")
+            .setItems(arrayOf("Single folder", "Multiple folders")) { _, i ->
+                if (i == 0) startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
+                else if (folders().isEmpty()) addFolder() else foldersWindow()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    // floating window with the folders already in the app; add them one at a time
+    private fun foldersWindow() {
+        val list = folders()
+        val names = list.map { folderName(Uri.parse(it)) }
+        val box = column().apply { setPadding(dp(20), dp(8), dp(20), dp(8)) }
+        box.addView(label(if (names.isEmpty()) "No folders yet." else "Tap a folder to remove it.", 13f, muted))
+        names.forEachIndexed { i, name ->
+            box.addView(label("📁  $name", 16f, ink).apply {
+                setPadding(0, dp(12), 0, dp(12))
+                setOnClickListener { removeFolder(list[i], name) }
+            })
+        }
+        AlertDialog.Builder(this).setTitle("Playlist folders (${names.size})").setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Add another folder") { _, _ -> addFolder() }
+            .setNegativeButton("Done") { _, _ -> tab = 1; browse() }.show()
+    }
+
+    private fun folderName(uri: Uri) = try {
+        contentResolver.query(DC.buildDocumentUriUsingTree(uri, DC.getTreeDocumentId(uri)),
+            arrayOf(DC.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
+    } catch (e: Exception) { null } ?: "Unavailable folder"
 
     private fun playlist(body: LinearLayout) {
-        val q = prefs.obj("playlist")
-        if (q.length() == 0) body.addView(label("Hold a lesson on Home to add it here.", 14f, muted))
-        for (k in queue()) lessonCard(body, k, q.getJSONObject(k).getString("name"), {
-            q.remove(k); prefs.edit().putString("playlist", q.toString()).apply(); browse()
-        }) { openSaved(q.getJSONObject(k), true) }
+        if (folders().isEmpty()) body.addView(label("No playlists yet. In Settings > Folder, choose Multiple folders.", 14f, muted))
+        for (saved in folders()) {
+            val root = Uri.parse(saved)
+            tree = root
+            val rootId = DC.getTreeDocumentId(root)
+            val rootName = folderName(root)
+            // the folder itself, plus any subfolder that holds episodes
+            val lists = listOf(rootId to rootName) + children(rootId)
+                .filter { it.dir && plain(it.name) !in reserved }.map { it.id to it.name }
+            for ((id, name) in lists) {
+                val episodes = layout(id).first
+                if (episodes.isEmpty() && (id != rootId || lists.size > 1)) continue
+                val open = "$saved $id"
+                card(body, R.drawable.ic_playlist, name, "${episodes.size} episodes · hold to remove",
+                    if (open in expanded) "Hide" else "Open", hold = { removeFolder(saved, rootName) }) {
+                    if (!expanded.remove(open)) expanded.add(open)
+                    browse()
+                }
+                if (open in expanded) {
+                    val folder = listOf(rootId to "Playlists", id to name)
+                    for (d in episodes) lessonCard(body, path(folder, d.name), d.name, {}) {
+                        tree = root; fromPlaylist = true; lesson(d, folder)
+                    }
+                }
+            }
+        }
+        tree = mainTree
+    }
+
+    private fun removeFolder(saved: String, name: String) {
+        AlertDialog.Builder(this).setTitle("Remove “$name”?").setMessage("The files stay on your phone.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove") { _, _ ->
+                prefs.edit().putString("folders", JSONArray(folders() - saved).toString()).apply()
+                if (tab == 4) foldersWindow() else browse()
+            }.show()
+    }
+
+    private var range = 0                                       // 0 week, 1 month, 2 year
+
+    private fun minutes(ms: Long) = ms / 60000
+    private fun duration(ms: Long) = minutes(ms).let { if (it >= 60) "${it / 60}h ${it % 60}m" else "${it}m" }
+
+    private fun panel(vararg views: View, pad: Int = 16) = column().apply {
+        background = round(surface).apply { setStroke(dp(1), edge) }
+        setPadding(dp(pad), dp(pad - 2), dp(pad), dp(pad - 2))
+        views.forEach { addView(it) }
+    }
+
+    private fun stats(body: LinearLayout) {
+        flushStats()
+        val all = prefs.obj("stats")
+        val cal = java.util.Calendar.getInstance()
+        val todayKey = dayFormat.format(cal.time)
+        body.addView(row(*listOf("Week", "Month", "Year").mapIndexed { i, name ->
+            label(name, 14f, if (i == range) green else ink).apply {
+                gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12))
+                background = round(if (i == range) soft else page, 22).apply { setStroke(dp(1), if (i == range) green else edge) }
+                setOnClickListener { range = i; browse() }
+            }
+        }.toTypedArray()))
+        val first = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, -6) }
+        val from = when (range) { 0 -> dayFormat.format(first.time); 1 -> todayKey.take(8) + "01"; else -> todayKey.take(4) + "-01-01" }
+        var ms = 0L
+        var lessons = 0
+        for (k in all.keys()) if (k >= from && k <= todayKey) {
+            ms += all.getJSONObject(k).optLong("ms")
+            lessons += all.getJSONObject(k).optJSONArray("done")?.length() ?: 0
+        }
+        fun big(t: String, v: String) = panel(label(t, 12f, muted), label(v, 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD }, pad = 14)
+        body.addView(row(big("Time", duration(ms)), big("Lessons", lessons.toString())).apply { setPadding(0, dp(12), 0, dp(12)) })
+        (0 until 2).forEach { i -> ((body.getChildAt(body.childCount - 1)) as LinearLayout).getChildAt(i).layoutParams =
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(if (i == 1) 5 else 0); marginEnd = dp(if (i == 0) 5 else 0) } }
+        // calendar for this month
+        val month = java.util.Calendar.getInstance().apply { set(java.util.Calendar.DAY_OF_MONTH, 1) }
+        val offset = (month.get(java.util.Calendar.DAY_OF_WEEK) - 2 + 7) % 7
+        val length = month.getActualMaximum(java.util.Calendar.DAY_OF_MONTH)
+        val prefix = dayFormat.format(month.time).take(8)
+        val top = (1..length).maxOf { all.optJSONObject(prefix + "%02d".format(it))?.optLong("ms") ?: 0L }.coerceAtLeast(1L)
+        val gap = (2.5f * resources.displayMetrics.density).toInt()
+        fun weekRow(vararg cells: View) = LinearLayout(this).apply {
+            cells.forEach { addView(it, LinearLayout.LayoutParams(0, if (it is TextView && it.tag == "day") dp(38) else -2, 1f).apply { setMargins(gap, gap, gap, gap) }) }
+        }
+        fun shade(v: Long) = (green and 0xFFFFFF) or ((0x40 + 0xBF * v / top).toInt() shl 24)
+        val grid = column()
+        grid.addView(weekRow(*"MTWTFSS".map { label(it.toString(), 11f, muted).apply { gravity = Gravity.CENTER } }.toTypedArray()))
+        var day = 1 - offset
+        while (day <= length) {
+            grid.addView(weekRow(*(0 until 7).map {
+                val n = day++
+                val v = if (n in 1..length) all.optJSONObject(prefix + "%02d".format(n))?.optLong("ms") ?: 0L else -1L
+                label(if (v >= 0) n.toString() else "", 11f, if (v * 100 / top > 60) page else muted).apply {
+                    tag = "day"
+                    gravity = Gravity.BOTTOM or Gravity.END; setPadding(0, 0, dp(5), dp(3))
+                    if (v >= 0) background = round(if (v == 0L) edge else shade(v), 8)
+                        .apply { if (prefix + "%02d".format(n) == todayKey) setStroke(dp(2), ink) }
+                }
+            }.toTypedArray()))
+        }
+        val legend = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END; setPadding(0, dp(12), 0, 0)
+            addView(label("Less", 11f, muted))
+            for (v in listOf(0L, top * 30 / 100, top * 55 / 100, top * 80 / 100, top)) addView(View(context).apply {
+                background = round(if (v == 0L) edge else shade(v), 4)
+            }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginStart = dp(6) })
+            addView(label("More", 11f, muted).apply { setPadding(dp(6), 0, 0, 0) })
+        }
+        body.addView(panel(
+            row(label(java.text.SimpleDateFormat("MMMM", java.util.Locale.ENGLISH).format(month.time), 14f, ink).apply { typeface = Typeface.DEFAULT_BOLD },
+                label("minutes per day", 12f, muted).apply { gravity = Gravity.END }),
+            grid.apply { setPadding(0, dp(10), 0, 0) }, legend))
+        body.addView(label("Counted while audio plays. A lesson counts when you reach its end.", 12f, muted).apply { setPadding(0, dp(12), 0, 0) })
     }
 
     private fun vocabulary(body: LinearLayout) {
@@ -522,7 +721,7 @@ class MainActivity : Activity() {
         else body.addView(label("${words.size} words", 14f, muted))
         for (w in words.take(200)) {
             val o = saved.getJSONObject(w)
-            card(body, R.drawable.ic_vocab, w, "Level ${o.optInt("level", 1)}", "Open") { wordDialog(w, o.getString("def")) }
+            card(body, R.drawable.ic_vocab, w, levelText(o), "Open") { wordDialog(w, o.getString("def")) }
         }
     }
 
@@ -530,10 +729,13 @@ class MainActivity : Activity() {
 
     private fun lesson(audio: Doc, folder: List<Pair<String, String>>) {
         close()
-        val siblings = children(folder.last().first)
+        val (episodes, texts) = layout(folder.last().first)
         val stem = audio.name.dropLast(4)
-        val pattern = Regex(Regex.escape(stem) + "(\\.[a-z]{2,3}([-_][a-z0-9]{2,4})?)?\\.(srt|vtt|txt)", RegexOption.IGNORE_CASE)
-        val text = siblings.filter { pattern.matches(it.name) }.minByOrNull { it.name.substringAfterLast('.').lowercase() }
+        val want = plain(stem)
+        val order = listOf("srt", "vtt", "txt")
+        val text = texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
+            .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
+        if (text == null) toast("No text file found for “$stem” (checked ${texts.size} files)")
         try {
             lines = text?.let { d -> parse(contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }) } ?: emptyList()
             key = path(folder, audio.name)
@@ -542,10 +744,10 @@ class MainActivity : Activity() {
                 prepare()
                 seekTo(prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
                 setOnCompletionListener {
-                    playButton?.text = "Play"
-                    val q = queue()
-                    val next = q.getOrNull(q.indexOf(key) + 1)
-                    if (fromPlaylist && next != null) handler.post { openSaved(prefs.obj("playlist").getJSONObject(next), true); toggle() }
+                    showPlay(false)
+                    markDone()
+                    val next = episodes.getOrNull(episodes.indexOfFirst { it.id == audio.id } + 1)
+                    if (fromPlaylist && next != null) handler.post { lesson(next, folder); toggle() }
                 }
             }
         } catch (e: Exception) { close(); toast("Can't open this lesson: ${e.message}"); return }
@@ -562,36 +764,67 @@ class MainActivity : Activity() {
         }
         root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
         if (karaoke) addSeekBar(root)
-        playButton = button("Play") { toggle() }
-        root.addView(row(
-            button("-10s") { seek(player!!.currentPosition - 10000) },
-            playButton!!,
-            button("${speed}x") {
-                speed = when (speed) { 1f -> 1.25f; 1.25f -> 0.75f; else -> 1f }
-                it.text = "${speed}x"
-                if (player!!.isPlaying) applySpeed()
-            },
-            button(if (repeat) "Repeat ✓" else "Repeat") { repeat = !repeat; it.text = if (repeat) "Repeat ✓" else "Repeat" }))
-        if (karaoke) (root.getChildAt(root.childCount - 1) as LinearLayout).let { controls ->
-            controls.setPadding(dp(4), 0, dp(4), dp(8))
-            for (i in 0 until controls.childCount) (controls.getChildAt(i) as Button).apply {
-                isAllCaps = false; minWidth = 0; minimumWidth = 0; setPadding(0, 0, 0, 0)
-                val play = this == playButton
-                background = round(if (play) green else page, 24).apply { if (!play) setStroke(dp(1), edge) }
-                setTextColor(if (play) page else ink)
-                layoutParams = LinearLayout.LayoutParams(0, dp(48), 1f).apply { marginStart = dp(3); marginEnd = dp(3) }
-            }
-        }
+        root.addView(controls())
         paint(root)
         setContentView(root)
         handler.post(tick)
+    }
+
+    private fun showPlay(on: Boolean) { playIcon?.setImageResource(if (on) R.drawable.ic_pause else R.drawable.ic_play) }
+
+    // one control style for every theme: icons with an underline bar
+    private fun cell(content: View, on: Boolean, action: (View, View) -> Unit): LinearLayout {
+        val bar = View(this).apply { setBackgroundColor(if (on) green else Color.TRANSPARENT) }
+        return column().apply {
+            addView(content, LinearLayout.LayoutParams(-1, dp(52)))
+            addView(bar, LinearLayout.LayoutParams(-1, dp(3)))
+            setOnClickListener { action(content, bar) }
+        }
+    }
+
+    private fun glyph(res: Int, size: Int, color: Int, over: String? = null) = FrameLayout(this).apply {
+        val img = icon(res, color)
+        addView(img, FrameLayout.LayoutParams(dp(size), dp(size), Gravity.CENTER))
+        if (over != null) addView(label(over, 8f, color).apply { typeface = Typeface.DEFAULT_BOLD }, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        tag = img
+    }
+
+    // speed, -10, play (centered), +10, repeat the current line
+    private fun controls(): LinearLayout {
+        val play = glyph(R.drawable.ic_play, 34, green)
+        playIcon = play.tag as ImageView
+        val speedText = label("${speed}x", 14f, muted).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+        val again = glyph(R.drawable.ic_repeat, 24, if (repeat) green else muted)
+        return row(
+            cell(speedText, false) { _, _ ->
+                speed = when (speed) { 1f -> 1.25f; 1.25f -> 0.75f; else -> 1f }
+                speedText.text = "${speed}x"
+                if (player!!.isPlaying) applySpeed()
+            },
+            cell(glyph(R.drawable.ic_back10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition - 10000) },
+            cell(play, true) { _, _ -> toggle() },
+            cell(glyph(R.drawable.ic_fwd10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition + 10000) },
+            cell(again, repeat) { _, bar ->
+                repeat = !repeat
+                (again.tag as ImageView).setColorFilter(if (repeat) green else muted)
+                bar.setBackgroundColor(if (repeat) green else Color.TRANSPARENT)
+            }).apply { setPadding(dp(8), 0, dp(8), dp(8)) }
+    }
+
+    // tap on empty space in a line: left third = previous line, right third = next, middle = play this line again
+    private fun blank(n: Int, fraction: Float) {
+        if (fraction < 1f / 3) step(-1)
+        else if (fraction > 2f / 3) step(1)
+        else lines.getOrNull(n)?.let {
+            if (it.start >= 0) { seek(it.start); if (player?.isPlaying == false) toggle() }
+        }
     }
 
     private fun applySpeed() { player?.let { it.playbackParams = it.playbackParams.setSpeed(speed) } }
     private fun toggle() {
         val p = player ?: return
         if (p.isPlaying) { p.pause(); savePosition() } else { clearSelection(); p.start(); applySpeed() }
-        playButton?.text = if (p.isPlaying) "Pause" else "Play"
+        showPlay(p.isPlaying)
         window.decorView.keepScreenOn = p.isPlaying
     }
     private fun seek(ms: Int) { clearSelection(); current = -1; player?.seekTo(ms.coerceAtLeast(0)) }
@@ -599,9 +832,12 @@ class MainActivity : Activity() {
     private fun follow() {
         val p = player ?: return
         val now = p.currentPosition
+        val tick = SystemClock.elapsedRealtime()
+        if (p.isPlaying && lastTick > 0) pending += minOf(tick - lastTick, 1000L)
+        lastTick = if (p.isPlaying) tick else 0
+        if (pending > 15000) flushStats()
+        lines.getOrNull(current)?.let { if (repeat && p.isPlaying && it.start >= 0 && now >= it.end) { p.seekTo(it.start); return } }
         seekBar?.let { if (!it.isPressed) it.progress = now }
-        val line = lines.getOrNull(current)
-        if (repeat && p.isPlaying && line != null && line.start >= 0 && now >= line.end) { p.seekTo(line.start); return }
         val i = lines.indexOfLast { it.start in 0..now }
         if (i != current) {
             current = i
@@ -648,8 +884,8 @@ class MainActivity : Activity() {
                 override fun updateDrawState(p: TextPaint) { if (line == selLine && k in selFrom..selTo) p.color = Color.WHITE }
             }, base + m.range.first, base + m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
             val level = forms(m.value.lowercase().replace('’', '\'')).firstNotNullOfOrNull { saved.optJSONObject(it) }?.optInt("level", 1)
-            val color = if (level == null) blue else if (level < 5) yellow else null
-            if (color != null) s.setSpan(BackgroundColorSpan((color and 0x00FFFFFF) or 0x55000000),
+            val color = if (level == null) (blue and 0xFFFFFF) or 0x55000000 else if (level in 1..4) fade(level) else null
+            if (color != null) s.setSpan(BackgroundColorSpan(color),
                 base + m.range.first, base + m.range.last + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
         }
         underline(s, base, l.text)
@@ -720,7 +956,7 @@ class MainActivity : Activity() {
                 alpha = if (karaoke && !on) 0.35f else 1f
                 // blank space: left half goes to the previous line, right half to the next
                 setOnTouchListener { _, e -> x = e.x; y = e.y; false }
-                setOnClickListener { if (!onWord(this, x, y)) { if (selLine >= 0) clearSelection() else step(if (x < width / 2) -1 else 1) } }
+                setOnClickListener { if (!onWord(this, x, y)) { if (selLine >= 0) clearSelection() else blank(n, x / width) } }
                 setOnLongClickListener { if (l.start >= 0) seek(l.start); true }
             }
         }
@@ -790,9 +1026,17 @@ class MainActivity : Activity() {
                 if (player == null) browse()
                 dialog.dismiss()
                 toast("Saved “$w” at level $n")
-            }.apply { setPadding(0, 0, 0, 0); setBackgroundColor(if (n < 5) levelColors[n - 1] else Color.LTGRAY); setTextColor(Color.BLACK) })
+            }.apply { setPadding(0, 0, 0, 0); setBackgroundColor(solid(n)); setTextColor(if (n <= 2) Color.BLACK else ink) })
         }
         body.addView(row(*levels.toTypedArray()))
+        body.addView(button(if (old?.optInt("level", 1) == 0) "Ignored ✓" else "Ignore") {
+            put("words", w, JSONObject().put("def", meaning).put("level", 0).put("lesson", old?.optString("lesson") ?: key)
+                .put("at", System.currentTimeMillis()))
+            saved = merged()
+            transcript.notifyDataSetChanged()
+            if (player == null) browse()
+            dialog.dismiss()
+        })
         body.addView(TextView(this).apply { text = listOf(portuguese(w), meaning).filter { it.isNotEmpty() }.joinToString("\n\n"); textSize = 16f; setPadding(0, 24, 0, 0) })
         dialog.show()
     }
@@ -824,12 +1068,42 @@ class MainActivity : Activity() {
     private fun android.content.SharedPreferences.obj(name: String) = JSONObject(getString(name, "{}")!!)
     private fun put(name: String, k: String, v: JSONObject) =
         prefs.edit().putString(name, prefs.obj(name).put(k, v).toString()).apply()
+    private val dayFormat = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US)
+    private var pending = 0L
+    private var lastTick = 0L
+
+    private fun today(): JSONObject {
+        val all = prefs.obj("stats")
+        val key = dayFormat.format(java.util.Date())
+        return (all.optJSONObject(key) ?: JSONObject().put("ms", 0L).put("done", JSONArray())).also { all.put(key, it); statsCache = all }
+    }
+    private var statsCache = JSONObject()
+    private fun saveStats() { prefs.edit().putString("stats", statsCache.toString()).apply() }
+
+    // listening time is counted while the audio plays; lessons count when they reach the end
+    private fun flushStats() {
+        if (pending <= 0) return
+        val day = today()
+        day.put("ms", day.optLong("ms") + pending)
+        pending = 0
+        saveStats()
+    }
+
+    private fun markDone() {
+        flushStats()
+        val day = today()
+        val done = day.getJSONArray("done")
+        if ((0 until done.length()).none { done.getString(it) == key }) done.put(key)
+        saveStats()
+    }
+
     private fun savePosition() {
+        flushStats()
         player?.let { val done = it.currentPosition > it.duration - 2000
             put("pos", key, JSONObject().put("ms", if (done) 0 else it.currentPosition).put("dur", it.duration).put("done", done).put("at", System.currentTimeMillis())) }
     }
     private fun close() {
-        tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick); player?.release(); player = null; playButton = null; seekBar = null
+        tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick); player?.release(); player = null; playIcon = null; seekBar = null
         window.decorView.keepScreenOn = false
     }
 
@@ -843,16 +1117,21 @@ class MainActivity : Activity() {
                     prefs.edit().putString("tree", u.toString()).apply()
                     open(u)
                 }
+                4 -> {
+                    contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    prefs.edit().putString("folders", JSONArray((folders() + u.toString()).distinct()).toString()).apply()
+                    foldersWindow()
+                }
                 2 -> {
-                    val json = JSONObject().put("format", "lore-player").put("words", prefs.obj("words")).put("pos", prefs.obj("pos")).put("playlist", prefs.obj("playlist"))
+                    val json = if (exportStats) statsFile() else JSONObject().put("format", "lore-player").put("words", prefs.obj("words")).put("pos", prefs.obj("pos"))
                     contentResolver.openOutputStream(u, "wt")!!.use { it.write(json.toString().toByteArray()) }
-                    toast("Backup saved")
+                    toast(if (exportStats) "Stats saved" else "Data saved")
                 }
                 3 -> {
                     val json = JSONObject(contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() })
-                    require(json.optString("format") == "lore-player") { "not a Lore Player backup" }
+                    require(json.optString("format") in listOf("lore-player", "lore-player-stats")) { "not a Lore Player backup" }
                     // merge: for each word and lesson, the newer entry wins
-                    for (name in listOf("words", "pos", "playlist")) {
+                    for (name in listOf("words", "pos")) {
                         val mine = prefs.obj(name)
                         val theirs = json.optJSONObject(name) ?: continue
                         for (k in theirs.keys()) {
@@ -861,6 +1140,17 @@ class MainActivity : Activity() {
                         }
                         prefs.edit().putString(name, mine.toString()).apply()
                     }
+                    val mine = prefs.obj("stats")
+                    json.optJSONObject("stats")?.let { theirs ->
+                        for (k in theirs.keys()) {
+                            val t = theirs.getJSONObject(k)
+                            val m = mine.optJSONObject(k) ?: JSONObject().put("ms", 0L).put("done", JSONArray())
+                            val done = linkedSetOf<String>()
+                            for (o in listOf(m, t)) o.optJSONArray("done")?.let { a -> for (i in 0 until a.length()) done.add(a.getString(i)) }
+                            mine.put(k, JSONObject().put("ms", maxOf(m.optLong("ms"), t.optLong("ms"))).put("done", JSONArray(done.toList())))
+                        }
+                    }
+                    prefs.edit().putString("stats", mine.toString()).apply()
                     saved = merged()
                     toast("Backup imported")
                 }

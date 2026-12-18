@@ -163,7 +163,9 @@ class MainActivity : Activity() {
     }
 
     private val themes = arrayOf("Midnight", "Signature", "Focus")
-    private val theme get() = prefs.getInt("theme", 1)
+    private val chosenTheme get() = prefs.getInt("theme", 1)     // the one picked in Settings
+    private var plainText = false                               // this lesson's text is JSON/TXT: no timing, so Midnight only
+    private val theme get() = if (plainText) 0 else chosenTheme
     private val karaoke get() = theme == 1
     private val green = Color.parseColor("#34D399")
     private val page = Color.parseColor("#111416")
@@ -247,7 +249,7 @@ class MainActivity : Activity() {
 
     private fun themeDialog() {
         val order = listOf(1, 0, 2)                              // Signature first
-        AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(order.map { themes[it] + if (it == 1) " (default)" else "" }.toTypedArray(), order.indexOf(theme)) { d, i ->
+        AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(order.map { themes[it] + if (it == 1) " (default)" else "" }.toTypedArray(), order.indexOf(chosenTheme)) { d, i ->
             prefs.edit().putInt("theme", order[i]).apply()
             d.dismiss()
             recreate()
@@ -585,7 +587,7 @@ class MainActivity : Activity() {
                     if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "Change") { folderDialog() }
                 card(body, R.drawable.ic_settings, "Font Style", "Size, font, spacing", "Edit") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "Change") { goalDialog() }
-                card(body, R.drawable.ic_settings, "Theme", themes[theme], "Change") { themeDialog() }
+                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + " · JSON and TXT lessons always use Midnight", "Change") { themeDialog() }
                 body.addView(label("v26", 12f, muted))
             }
         }
@@ -972,12 +974,16 @@ class MainActivity : Activity() {
         val (episodes, texts) = layout(folder.last().first)
         val stem = audio.name.dropLast(4)
         val want = plain(stem)
-        val order = listOf("srt", "vtt", "txt")
+        val order = listOf("srt", "vtt", "txt", "json")
         val text = texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
             .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
+        plainText = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
         if (text == null) toast("No text file found for “$stem” (checked ${texts.size} files)")
         try {
-            lines = text?.let { d -> parse(contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }) } ?: emptyList()
+            lines = text?.let { d ->
+                val raw = contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }
+                if (d.name.endsWith(".json", true)) parseJson(raw).also { if (it.isEmpty()) toast("No text found in “${d.name}”") } else parse(raw)
+            } ?: emptyList()
             key = path(folder, audio.name)
             val p = if (adopt) Playback.player!! else MediaPlayer().apply {
                 setAudioAttributes(Playback.attributes)
@@ -1011,7 +1017,7 @@ class MainActivity : Activity() {
             })
         }
         root.addView(list, LinearLayout.LayoutParams(-1, 0, 1f))
-        if (karaoke) addSeekBar(root)
+        if (karaoke || theme == 0) addSeekBar(root)             // Signature and Midnight show the progress bar
         root.addView(controls())
         paint(root)
         setContentView(root)
@@ -1044,7 +1050,8 @@ class MainActivity : Activity() {
         val play = glyph(R.drawable.ic_play, 34, green)
         playIcon = play.tag as ImageView
         val speedText = label("${speed}x", 14f, muted).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
-        val again = glyph(R.drawable.ic_repeat, 24, if (repeat) green else muted)
+        val noRepeat = plainText                                 // JSON/TXT have no line timing, so there is nothing to repeat
+        val again = glyph(R.drawable.ic_repeat, 24, if (repeat && !noRepeat) green else muted)
         return row(
             cell(speedText, false) { _, _ ->
                 speed = when (speed) { 1f -> 1.25f; 1.25f -> 0.75f; else -> 1f }
@@ -1054,11 +1061,12 @@ class MainActivity : Activity() {
             cell(glyph(R.drawable.ic_back10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition - 10000) },
             cell(play, true) { _, _ -> toggle() },
             cell(glyph(R.drawable.ic_fwd10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition + 10000) },
-            cell(again, repeat) { _, bar ->
+            cell(again, repeat && !noRepeat) { _, bar ->
                 repeat = !repeat
                 (again.tag as ImageView).setColorFilter(if (repeat) green else muted)
                 bar.setBackgroundColor(if (repeat) green else Color.TRANSPARENT)
-            }).apply { setPadding(dp(8), 0, dp(8), dp(8)) }
+            }.apply { if (noRepeat) { alpha = 0.3f; isEnabled = false; setOnClickListener(null); isClickable = false } }
+        ).apply { setPadding(dp(8), 0, dp(8), dp(8)) }
     }
 
     // tap on empty space in a line: left third = previous line, right third = next, middle = play this line again
@@ -1115,6 +1123,27 @@ class MainActivity : Activity() {
                 if (i >= 0 && !focused()) list?.smoothScrollToPositionFromTop(i, if (karaoke) list!!.height / 3 else 200)
             }
         }
+    }
+
+    // JSON transcripts: only the text is read, one line per paragraph, with no timing (like a .txt file).
+    //   {"passages":[{"text":"…\n\n…"}]}      each passage's "text"; blank lines split paragraphs
+    //   {"stories":[{"paragraphs":["…"]}]}     each paragraph string
+    //   {"paragraphs":[{"en":"…","pt":null}]}  the "en" side of each paragraph
+    // Stray scanner tokens such as "wYzN3IjN4kjM" are dropped, and paragraphs left empty are skipped.
+    private fun parseJson(raw: String): List<Line> {
+        val out = mutableListOf<String>()
+        val junk = Regex("\\b(?=[A-Za-z0-9]*\\d)(?=[A-Za-z0-9]*[a-z])(?=[A-Za-z0-9]*[A-Z])[A-Za-z0-9]{10,}\\b")
+        fun add(t: String) = t.replace(junk, " ").split(Regex("\\n\\s*\\n"))
+            .map { it.replace(Regex("\\s+"), " ").trim() }.filter { it.isNotEmpty() }.forEach { out.add(it) }
+        fun walk(v: Any?) {
+            when (v) {
+                is String -> add(v)
+                is JSONArray -> for (i in 0 until v.length()) walk(v.opt(i))
+                is JSONObject -> for (k in listOf("passages", "stories", "paragraphs", "text", "en")) if (v.has(k)) { walk(v.opt(k)); break }
+            }
+        }
+        try { walk(org.json.JSONTokener(raw.removePrefix("\uFEFF")).nextValue()) } catch (e: Exception) { toast("Can't read this JSON file.") }
+        return out.map { Line(-1, Int.MAX_VALUE, it) }
     }
 
     private fun parse(raw: String): List<Line> {

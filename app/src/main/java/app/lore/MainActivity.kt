@@ -38,7 +38,7 @@ class MainActivity : Activity() {
     }
     private var tree: Uri? = null                               // folder of what is being listed or played
     private val mainTree get() = prefs.getString("tree", null)?.let { Uri.parse(it) }
-    private val expanded = mutableSetOf<String>()               // open playlists
+    private var openList: Triple<String, String, String>? = null   // playlist page that is open: folder uri, folder id, name
     private var saved = JSONObject()                            // saved words, cached for highlighting
     private val yellow = Color.parseColor("#FFD51F")            // same as the PC app: saved words
     private val blue = Color.parseColor("#6EC1FF")              // new words
@@ -133,6 +133,7 @@ class MainActivity : Activity() {
         if (reviewing) leaveReview()
         else if (selLine >= 0) clearSelection()
         else if (player != null) { close(); browse() }
+        else if (tab == 1 && openList != null) { openList = null; browse() }
         else if (tab != 0) { tab = 0; browse() }
         else if (stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
         else super.onBackPressed()
@@ -543,7 +544,7 @@ class MainActivity : Activity() {
     private fun browse() {
         tree = mainTree
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
-        val title = listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
+        val title = (if (tab == 1) openList?.third else null) ?: listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
         when (tab) {
             0 -> home(body)
             1 -> playlist(body)
@@ -576,7 +577,7 @@ class MainActivity : Activity() {
                 })
                 addView(View(context).apply { setBackgroundColor(if (i == tab) green else Color.TRANSPARENT) },
                     LinearLayout.LayoutParams(-1, dp(3)))
-                setOnClickListener { tab = i; browse() }
+                setOnClickListener { if (i == 1 && tab == 1) openList = null; tab = i; browse() }
             }
         }.toTypedArray()))
         paint(root)
@@ -680,6 +681,10 @@ class MainActivity : Activity() {
     } catch (e: Exception) { null } ?: "Unavailable folder"
 
     private fun playlist(body: LinearLayout) {
+        openList?.let { (listSaved, id, name) ->
+            if (listSaved in folders()) { episodesPage(body, listSaved, id, name); return }
+            openList = null
+        }
         if (folders().isEmpty()) body.addView(label("No playlists yet. In Settings > Folder, choose Multiple folders.", 14f, muted))
         for (saved in folders()) {
             val root = Uri.parse(saved)
@@ -692,19 +697,27 @@ class MainActivity : Activity() {
             for ((id, name) in lists) {
                 val episodes = layout(id).first
                 if (episodes.isEmpty() && (id != rootId || lists.size > 1)) continue
-                val open = "$saved $id"
                 card(body, R.drawable.ic_playlist, name, "${episodes.size} episodes · hold to remove",
-                    if (open in expanded) "Hide" else "Open", hold = { removeFolder(saved, rootName) }) {
-                    if (!expanded.remove(open)) expanded.add(open)
+                    "Open", hold = { removeFolder(saved, rootName) }) {
+                    openList = Triple(saved, id, name)
                     browse()
                 }
-                if (open in expanded) {
-                    val folder = listOf(rootId to "Playlists", id to name)
-                    for (d in episodes) lessonCard(body, path(folder, d.name), d.name, {}) {
-                        tree = root; fromPlaylist = true; lesson(d, folder)
-                    }
-                }
             }
+        }
+        tree = mainTree
+    }
+
+    // one playlist on its own page: its episodes, with a way back to all playlists
+    private fun episodesPage(body: LinearLayout, listSaved: String, id: String, name: String) {
+        val root = Uri.parse(listSaved)
+        tree = root
+        val rootId = DC.getTreeDocumentId(root)
+        card(body, R.drawable.ic_playlist, "All playlists", "Go back", "Back") { openList = null; browse() }
+        val episodes = layout(id).first
+        if (episodes.isEmpty()) body.addView(label("No episodes in this playlist.", 14f, muted))
+        val folder = listOf(rootId to "Playlists", id to name)
+        for (d in episodes) lessonCard(body, path(folder, d.name), d.name, {}) {
+            tree = root; fromPlaylist = true; lesson(d, folder)
         }
         tree = mainTree
     }
@@ -714,6 +727,7 @@ class MainActivity : Activity() {
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Remove") { _, _ ->
                 prefs.edit().putString("folders", JSONArray(folders() - saved).toString()).apply()
+                if (openList?.first == saved) openList = null
                 if (tab == 4) foldersWindow() else browse()
             }.show()
     }

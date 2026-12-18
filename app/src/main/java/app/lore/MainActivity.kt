@@ -187,6 +187,32 @@ class MainActivity : Activity() {
 
     private fun todayMs(): Long { flushStats(); return today().optLong("ms") }
 
+    // A day counts toward the streak if its goal was reached when it happened ("met"),
+    // or if its listening time covers the current goal (older days, lowered goals).
+    private fun dayMet(day: JSONObject?) = day != null &&
+        (day.optBoolean("met") || day.optLong("ms") >= goalMinutes() * 60000L)
+
+    // returns (current streak, best streak). Today not being finished yet doesn't break the streak.
+    private fun goalStreaks(all: JSONObject): Pair<Int, Int> {
+        val cal = java.util.Calendar.getInstance()
+        val todayKey = dayFormat.format(cal.time)
+        var current = 0
+        if (!dayMet(all.optJSONObject(todayKey))) cal.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        while (dayMet(all.optJSONObject(dayFormat.format(cal.time)))) { current++; cal.add(java.util.Calendar.DAY_OF_YEAR, -1) }
+        var best = 0
+        var run = 0
+        var prev: java.util.Calendar? = null
+        for (k in all.keys().asSequence().filter { dayMet(all.optJSONObject(it)) }.sorted()) {
+            val d = java.util.Calendar.getInstance().apply { time = dayFormat.parse(k)!! }
+            val next = prev?.clone() as java.util.Calendar?
+            next?.add(java.util.Calendar.DAY_OF_YEAR, 1)
+            run = if (next != null && dayFormat.format(next.time) == k) run + 1 else 1
+            best = maxOf(best, run)
+            prev = d
+        }
+        return current to maxOf(best, current)
+    }
+
     private fun goalDialog() {
         val presets = listOf(30, 60, 120)
         val now = goalMinutes()
@@ -259,7 +285,7 @@ class MainActivity : Activity() {
             progressBackgroundTintList = ColorStateList.valueOf(muted)
         }, LinearLayout.LayoutParams(-1, dp(12)))
         c.addView(text, LinearLayout.LayoutParams(0, -2, 1f))
-        c.addView(label(action, 13f, green).apply {
+        if (action.isNotEmpty()) c.addView(label(action, 13f, green).apply {
             typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             background = round(soft, 22); setPadding(dp(12), 0, dp(12), 0)
         }, LinearLayout.LayoutParams(-2, dp(44)))
@@ -595,7 +621,7 @@ class MainActivity : Activity() {
         val done = todayMs() / 60000
         card(body, R.drawable.ic_stats, "Daily goal",
             if (done >= goal) "Reached: $done of $goal min today" else "$done of $goal min today",
-            "Change", pct = minOf(100L, done * 100 / goal).toInt()) { goalDialog() }
+            "", pct = minOf(100L, done * 100 / goal).toInt()) { }
         prefs.obj("last").optJSONObject("item")?.let { e ->
             card(body, R.drawable.ic_mic, e.getString("name").dropLast(4), "Last played", "Continue") { openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists") }
         }
@@ -767,6 +793,10 @@ class MainActivity : Activity() {
         body.addView(row(big("Time", duration(ms)), big("Lessons", lessons.toString())).apply { setPadding(0, dp(12), 0, dp(12)) })
         (0 until 2).forEach { i -> ((body.getChildAt(body.childCount - 1)) as LinearLayout).getChildAt(i).layoutParams =
             LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(if (i == 1) 5 else 0); marginEnd = dp(if (i == 0) 5 else 0) } }
+        val (streak, bestStreak) = goalStreaks(all)
+        body.addView(row(big("Goal streak", if (streak == 1) "1 day" else "$streak days"), big("Best streak", if (bestStreak == 1) "1 day" else "$bestStreak days")).apply { setPadding(0, 0, 0, dp(12)) })
+        (0 until 2).forEach { i -> ((body.getChildAt(body.childCount - 1)) as LinearLayout).getChildAt(i).layoutParams =
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(if (i == 1) 5 else 0); marginEnd = dp(if (i == 0) 5 else 0) } }
         // calendar for this month
         val month = java.util.Calendar.getInstance().apply { set(java.util.Calendar.DAY_OF_MONTH, 1) }
         val offset = (month.get(java.util.Calendar.DAY_OF_WEEK) - 2 + 7) % 7
@@ -805,7 +835,7 @@ class MainActivity : Activity() {
             row(label(java.text.SimpleDateFormat("MMMM", java.util.Locale.ENGLISH).format(month.time), 14f, ink).apply { typeface = Typeface.DEFAULT_BOLD },
                 label("minutes per day", 12f, muted).apply { gravity = Gravity.END }),
             grid.apply { setPadding(0, dp(10), 0, 0) }, legend))
-        body.addView(label("Counted while audio plays. A lesson counts when you reach its end.", 12f, muted).apply { setPadding(0, dp(12), 0, 0) })
+        body.addView(label("Counted while audio plays. A lesson counts when you reach its end. A streak is consecutive days you reach your daily goal (set it in Settings).", 12f, muted).apply { setPadding(0, dp(12), 0, 0) })
     }
 
     private fun vocabulary(body: LinearLayout) {
@@ -1332,6 +1362,7 @@ class MainActivity : Activity() {
         pending = 0
         saveStats()
         val dayKey = dayFormat.format(java.util.Date())
+        if (day.optLong("ms") >= goalMinutes() * 60000L && !day.optBoolean("met")) { day.put("met", true); saveStats() }
         if (day.optLong("ms") >= goalMinutes() * 60000L && prefs.getString("goalDay", "") != dayKey) {
             prefs.edit().putString("goalDay", dayKey).apply()   // once per day
             toast("Daily goal reached 🎉")
@@ -1401,7 +1432,8 @@ class MainActivity : Activity() {
                             val m = mine.optJSONObject(k) ?: JSONObject().put("ms", 0L).put("done", JSONArray())
                             val done = linkedSetOf<String>()
                             for (o in listOf(m, t)) o.optJSONArray("done")?.let { a -> for (i in 0 until a.length()) done.add(a.getString(i)) }
-                            mine.put(k, JSONObject().put("ms", maxOf(m.optLong("ms"), t.optLong("ms"))).put("done", JSONArray(done.toList())))
+                            mine.put(k, JSONObject().put("ms", maxOf(m.optLong("ms"), t.optLong("ms"))).put("done", JSONArray(done.toList()))
+                                .put("met", m.optBoolean("met") || t.optBoolean("met")))
                         }
                     }
                     prefs.edit().putString("stats", mine.toString()).apply()

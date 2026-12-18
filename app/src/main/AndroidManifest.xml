@@ -1,8 +1,14 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- background playback: keep the audio running with the screen off, show lock-screen controls -->
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+  <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
+  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+  <uses-permission android:name="android.permission.WAKE_LOCK"/>
   <application android:label="Lore Player" android:icon="@mipmap/ic_launcher" android:theme="@style/Lore">
     <activity android:name=".MainActivity" android:exported="true"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
     </activity>
+    <service android:name=".PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback"/>
   </application>
 </manifest>

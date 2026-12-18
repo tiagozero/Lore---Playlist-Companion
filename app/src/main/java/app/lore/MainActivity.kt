@@ -70,12 +70,18 @@ class MainActivity : Activity() {
     }
     private val fonts = listOf("Sans" to Typeface.SANS_SERIF, "Serif" to Typeface.SERIF, "Mono" to Typeface.MONOSPACE)
     private val stack = mutableListOf<Pair<String, String>>()   // folder id, name
-    private var player: MediaPlayer? = null
+    private var player: MediaPlayer?                            // the player lives in Playback, so it outlives this screen
+        get() = Playback.player
+        set(v) { Playback.player = v }
     private var key = ""                                        // lesson path inside the chosen folder
     private var lines = listOf<Line>()
     private var current = -1
-    private var speed = 1f
+    private var speed: Float
+        get() = Playback.speed
+        set(v) { Playback.speed = v }
     private var repeat = false
+    private var shown = false                                   // in front and screen on: otherwise nothing is redrawn
+    private var lastSave = 0L
     private var list: ListView? = null
     private var playIcon: ImageView? = null
     private val handler = Handler(Looper.getMainLooper())
@@ -88,14 +94,44 @@ class MainActivity : Activity() {
         super.onCreate(state)
         tab = state?.getInt("tab") ?: 0
         saved = merged()
+        if (Playback.player != null && pickUp()) return
         prefs.getString("tree", null)?.let { open(Uri.parse(it)) } ?: browse()
     }
     override fun onSaveInstanceState(out: Bundle) { out.putInt("tab", tab); super.onSaveInstanceState(out) }
+    override fun onStart() {
+        super.onStart()
+        shown = true
+        if (player != null) { current = -1; follow() }          // redraw what was skipped while the screen was off
+    }
+    override fun onStop() { shown = false; super.onStop() }
     override fun onPause() { clearSelection(); savePosition(); super.onPause() }
-    override fun onDestroy() { close(); super.onDestroy() }
+    override fun onDestroy() {
+        // finished by the user: stop. Destroyed by the system while the audio plays: let it play on
+        if (!isFinishing && Playback.playing) detach() else close()
+        super.onDestroy()
+    }
+
+    private fun detach() {
+        tip?.dismiss(); tip = null
+        savePosition(); handler.removeCallbacks(tick)
+        Playback.stepLine = null
+        player?.setOnCompletionListener { Playback.release() }
+        playIcon = null; seekBar = null
+    }
+
+    // Android closed this screen while the lesson kept playing: show it again without restarting the audio
+    private fun pickUp(): Boolean {
+        val e = prefs.obj("last").optJSONObject("item") ?: return false
+        val root = mainTree ?: return false
+        stack.clear(); stack.add(DC.getTreeDocumentId(root) to "Lessons")
+        openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists", true)
+        return player != null
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (selLine >= 0) clearSelection()
+        if (reviewing) leaveReview()
+        else if (selLine >= 0) clearSelection()
         else if (player != null) { close(); browse() }
         else if (tab != 0) { tab = 0; browse() }
         else if (stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
@@ -143,6 +179,43 @@ class MainActivity : Activity() {
         root.setBackgroundColor(page)
         window.statusBarColor = page
         window.navigationBarColor = page
+    }
+
+    // ---- daily goal: minutes of listening per day
+    private fun goalMinutes() = prefs.getInt("goal", 30).coerceAtLeast(1)
+
+    private fun todayMs(): Long { flushStats(); return today().optLong("ms") }
+
+    private fun goalDialog() {
+        val presets = listOf(30, 60, 120)
+        val now = goalMinutes()
+        val names = presets.map { "$it minutes" } + (if (now in presets) "Custom…" else "Custom… ($now min)")
+        AlertDialog.Builder(this).setTitle("Daily goal")
+            .setSingleChoiceItems(names.toTypedArray(), presets.indexOf(now).let { if (it < 0) 3 else it }) { d, i ->
+                d.dismiss()
+                if (i < presets.size) setGoal(presets[i]) else customGoal()
+            }.setNegativeButton("Cancel", null).show()
+    }
+
+    private fun customGoal() {
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(goalMinutes().toString()); setSelection(text.length)
+            hint = "Minutes per day"
+        }
+        val box = column().apply { setPadding(dp(24), dp(8), dp(24), 0); addView(input) }
+        AlertDialog.Builder(this).setTitle("Custom goal (minutes)").setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val n = input.text.toString().trim().toIntOrNull()
+                if (n == null || n < 1) toast("Enter a number of minutes, 1 or more.") else setGoal(minOf(n, 1440))
+            }.show()
+    }
+
+    private fun setGoal(minutes: Int) {
+        prefs.edit().putInt("goal", minutes).apply()
+        toast("Daily goal: $minutes minutes")
+        browse()
     }
 
     private fun themeDialog() {
@@ -296,7 +369,7 @@ class MainActivity : Activity() {
         super.onResume()
         val before = stamp
         loadTerms()
-        if (before != stamp) { if (player == null) browse() else refresh() }
+        if (before != stamp) { if (player == null) { if (!reviewing) browse() } else refresh() }
     }
 
     // phrases: blue underline = new, yellow = learning, none = known
@@ -416,13 +489,22 @@ class MainActivity : Activity() {
             clearSelection()
             toast(if (n == 0) "Ignored “$key”" else "Saved “$key” at level $n")
         }
-        box.addView(row(*(1..5).map { n ->
-            label(if (old?.optInt("level", 1) == n) "$n ✓" else "$n", 17f, if (n <= 2) Color.BLACK else ink).apply {
-                gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16))
-                background = round(solid(n), 10)
-                setOnClickListener { save(n) }
+        // round level buttons with a little space between them
+        box.addView(LinearLayout(this).apply {
+            (1..5).forEach { n ->
+                val current = old?.optInt("level", 1) == n
+                addView(SquareText(this@MainActivity).apply {
+                    text = if (current) "$n ✓" else "$n"
+                    textSize = 17f; setTextColor(if (n <= 2) Color.BLACK else ink)
+                    gravity = Gravity.CENTER
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL; setColor(solid(n))
+                        if (current) setStroke(dp(2), ink)
+                    }
+                    setOnClickListener { save(n) }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(5), dp(4), dp(5), dp(4)) })
             }
-        }.toTypedArray()))
+        })
         box.addView(label(if (old?.optInt("level", 1) == 0) "Ignored ✓" else "Ignore", 15f, muted).apply {
             gravity = Gravity.CENTER; setPadding(0, dp(12), 0, dp(12))
             background = round(page, 10).apply { setStroke(dp(1), edge) }
@@ -475,8 +557,9 @@ class MainActivity : Activity() {
                 card(body, R.drawable.ic_cap, "Folder",
                     if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "Change") { folderDialog() }
                 card(body, R.drawable.ic_settings, "Font Style", "Size, font, spacing", "Edit") { fontDialog() }
+                card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "Change") { goalDialog() }
                 card(body, R.drawable.ic_settings, "Theme", themes[theme], "Change") { themeDialog() }
-                body.addView(label("v24", 12f, muted))
+                body.addView(label("v26", 12f, muted))
             }
         }
         val root = column()
@@ -507,6 +590,11 @@ class MainActivity : Activity() {
             }
             return
         }
+        val goal = goalMinutes()
+        val done = todayMs() / 60000
+        card(body, R.drawable.ic_stats, "Daily goal",
+            if (done >= goal) "Reached: $done of $goal min today" else "$done of $goal min today",
+            "Change", pct = minOf(100L, done * 100 / goal).toInt()) { goalDialog() }
         prefs.obj("last").optJSONObject("item")?.let { e ->
             card(body, R.drawable.ic_mic, e.getString("name").dropLast(4), "Last played", "Continue") { openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists") }
         }
@@ -526,12 +614,12 @@ class MainActivity : Activity() {
         .put("tree", tree.toString())
         .put("folder", JSONArray(folder.map { JSONArray(listOf(it.first, it.second)) })).put("at", System.currentTimeMillis())
 
-    private fun openSaved(e: JSONObject, queued: Boolean) {
+    private fun openSaved(e: JSONObject, queued: Boolean, adopt: Boolean = false) {
         val f = e.getJSONArray("folder")
         fromPlaylist = queued
         tree = e.optString("tree").let { if (it.isEmpty() || it == "null") mainTree else Uri.parse(it) }
         lesson(Doc(e.getString("id"), e.getString("name"), false),
-            (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) })
+            (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) }, adopt)
     }
 
     private fun folders() = JSONArray(prefs.getString("folders", "[]")).let { a -> (0 until a.length()).map { a.getString(it) } }
@@ -707,6 +795,9 @@ class MainActivity : Activity() {
     }
 
     private fun vocabulary(body: LinearLayout) {
+        val pool = reviewPool()
+        if (pool.isNotEmpty()) card(body, R.drawable.ic_cap, "Flashcards",
+            "${minOf(10, pool.size)} of ${pool.size} words · " + (if (filter == 0) "levels 1–4" else "level $filter"), "Start") { startReview() }
         body.addView(row(*(0..5).map { n ->
             label(if (n == 0) "All" else "$n", 14f, if (n == filter) green else muted).apply {
                 gravity = Gravity.CENTER; setPadding(0, 24, 0, 24)
@@ -725,10 +816,115 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---- flashcards: a short round over the words behind the level filter above
+    private var deck = mutableListOf<String>()                  // words still to get right in this round
+    private var missed = mutableSetOf<String>()                 // words answered "Again" at least once this round
+    private var cardsTotal = 0
+    private var promoted = 0
+    private var reviewing = false
+    private var revealed = false
+
+    // All = the words being learned (levels 1-4); a level filter reviews exactly that level
+    private fun reviewPool() = saved.keys().asSequence().filter {
+        val n = saved.getJSONObject(it).optInt("level", 1)
+        if (filter == 0) n in 1..4 else n == filter
+    }.toList()
+
+    private fun startReview() {
+        val pool = reviewPool()
+        if (pool.isEmpty()) { toast("No words to review here yet."); return }
+        // lower levels come up more often, with some luck so no two rounds are the same
+        deck = pool.sortedBy { saved.getJSONObject(it).optInt("level", 1) + Math.random() * 3 }.take(10).toMutableList()
+        missed = mutableSetOf(); cardsTotal = deck.size; promoted = 0
+        reviewing = true; revealed = false
+        showCard()
+    }
+
+    private fun leaveReview() { reviewing = false; deck.clear(); browse() }
+
+    private fun pill(text: String, filled: Boolean, action: () -> Unit) = label(text, 16f, if (filled) Color.BLACK else ink).apply {
+        typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16))
+        background = round(if (filled) green else page, 24).apply { if (!filled) setStroke(dp(1), edge) }
+        setOnClickListener { action() }
+    }
+
+    private fun showCard() {
+        val w = deck.firstOrNull() ?: return reviewDone()
+        val o = saved.getJSONObject(w)
+        val level = o.optInt("level", 1).coerceIn(1, 5)
+        val root = column().apply { setPadding(dp(18), dp(14), dp(18), dp(18)) }
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        head.addView(label("Flashcards", 22f, ink).apply { typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(label("${cardsTotal - deck.size} / $cardsTotal", 14f, muted).apply { setPadding(0, 0, dp(14), 0) })
+        head.addView(label("✕", 22f, muted).apply { setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { leaveReview() } })
+        root.addView(head)
+        root.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = cardsTotal; progress = cardsTotal - deck.size
+            progressTintList = ColorStateList.valueOf(green); progressBackgroundTintList = ColorStateList.valueOf(edge)
+        }, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(8); bottomMargin = dp(16) })
+
+        val face = column().apply {
+            gravity = Gravity.CENTER_HORIZONTAL
+            background = round(surface, 20).apply { setStroke(dp(1), edge) }
+            setPadding(dp(20), dp(28), dp(20), dp(20))
+            if (!revealed) setOnClickListener { revealed = true; showCard() }
+        }
+        face.addView(label("Level $level", 12f, if (level <= 2) Color.BLACK else ink).apply {
+            background = round(solid(level), 12); setPadding(dp(10), dp(4), dp(10), dp(4))
+        }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(20) })
+        face.addView(label(w, 34f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER })
+        if (revealed) {
+            // the saved meaning if there is one, otherwise the dictionary
+            val back = o.optString("def").ifBlank { listOf(portuguese(w), definitions(w)).filter { it.isNotBlank() }.joinToString("\n\n") }
+                .ifBlank { "No definition saved for this word." }
+            face.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(22); bottomMargin = dp(16) })
+            face.addView(ScrollView(this).apply { addView(label(back.trim(), 18f, ink)) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        } else {
+            face.addView(label("Tap to show the answer", 14f, muted).apply { setPadding(0, dp(24), 0, 0) })
+        }
+        root.addView(face, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(16) })
+        if (!revealed) root.addView(pill("Show answer", true) { revealed = true; showCard() })
+        else root.addView(LinearLayout(this).apply {
+            addView(pill("Again", false) { grade(false) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
+            addView(pill("Good", true) { grade(true) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        })
+        paint(root)
+        setContentView(root)
+    }
+
+    // Good moves the word up one level (only if it was right the first time this round); Again brings it back later
+    private fun grade(good: Boolean) {
+        val w = deck.firstOrNull() ?: return
+        deck.removeAt(0)
+        if (good) {
+            val o = saved.getJSONObject(w)
+            val level = o.optInt("level", 1)
+            if (w !in missed && level in 1..4) {
+                put("words", w, JSONObject().put("def", o.optString("def")).put("level", level + 1)
+                    .put("lesson", o.optString("lesson")).put("at", System.currentTimeMillis()))
+                saved = merged()
+                promoted++
+            }
+        } else { missed.add(w); deck.add(w) }
+        revealed = false
+        showCard()
+    }
+
+    private fun reviewDone() {
+        val moved = when (promoted) { 0 -> "none moved up a level"; 1 -> "1 moved up a level"; else -> "$promoted moved up a level" }
+        val root = column().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
+        root.addView(label("Round complete", 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER })
+        root.addView(label("$cardsTotal words · $moved", 15f, muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(28)) })
+        root.addView(pill("Another round", true) { startReview() })
+        root.addView(pill("Back to vocabulary", false) { leaveReview() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
+        paint(root)
+        setContentView(root)
+    }
+
     private fun uri(d: Doc) = DC.buildDocumentUriUsingTree(tree!!, d.id)
 
-    private fun lesson(audio: Doc, folder: List<Pair<String, String>>) {
-        close()
+    private fun lesson(audio: Doc, folder: List<Pair<String, String>>, adopt: Boolean = false) {
+        if (!adopt) close(false)                                // keep the playback service alive between lessons
         val (episodes, texts) = layout(folder.last().first)
         val stem = audio.name.dropLast(4)
         val want = plain(stem)
@@ -739,17 +935,25 @@ class MainActivity : Activity() {
         try {
             lines = text?.let { d -> parse(contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }) } ?: emptyList()
             key = path(folder, audio.name)
-            player = MediaPlayer().apply {
+            val p = if (adopt) Playback.player!! else MediaPlayer().apply {
+                setAudioAttributes(Playback.attributes)
+                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)   // keeps the CPU awake while it plays
                 setDataSource(this@MainActivity, uri(audio))
                 prepare()
                 seekTo(prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
-                setOnCompletionListener {
-                    showPlay(false)
-                    markDone()
-                    val next = episodes.getOrNull(episodes.indexOfFirst { it.id == audio.id } + 1)
-                    if (fromPlaylist && next != null) handler.post { lesson(next, folder); toggle() }
-                }
             }
+            p.setOnCompletionListener {
+                showPlay(false)
+                markDone()
+                Playback.ended()
+                val next = episodes.getOrNull(episodes.indexOfFirst { it.id == audio.id } + 1)
+                if (fromPlaylist && next != null) { Playback.stayAwake(this); handler.post { lesson(next, folder); toggle() } }
+            }
+            player = p
+            Playback.title = stem
+            Playback.subtitle = key.substringBeforeLast('/', "").substringAfterLast('/').ifEmpty { "Lore Player" }
+            Playback.stepLine = { d -> step(d) }
+            Playback.service?.update()
         } catch (e: Exception) { close(); toast("Can't open this lesson: ${e.message}"); return }
         put("last", "item", entry(audio, folder))
         current = -1
@@ -770,7 +974,9 @@ class MainActivity : Activity() {
         handler.post(tick)
     }
 
-    private fun showPlay(on: Boolean) { playIcon?.setImageResource(if (on) R.drawable.ic_pause else R.drawable.ic_play) }
+    private fun showPlay(on: Boolean) {
+        playIcon?.let { if (it.tag != on) { it.tag = on; it.setImageResource(if (on) R.drawable.ic_pause else R.drawable.ic_play) } }
+    }
 
     // one control style for every theme: icons with an underline bar
     private fun cell(content: View, on: Boolean, action: (View, View) -> Unit): LinearLayout {
@@ -820,14 +1026,27 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applySpeed() { player?.let { it.playbackParams = it.playbackParams.setSpeed(speed) } }
+    private fun applySpeed() { Playback.applySpeed(); Playback.service?.sync() }
     private fun toggle() {
         val p = player ?: return
-        if (p.isPlaying) { p.pause(); savePosition() } else { clearSelection(); p.start(); applySpeed() }
-        showPlay(p.isPlaying)
-        window.decorView.keepScreenOn = p.isPlaying
+        if (p.isPlaying) { Playback.pause(); savePosition() }
+        else { clearSelection(); if (shown) askNotifications(); Playback.play(this) }
+        showPlay(Playback.playing)
+        window.decorView.keepScreenOn = Playback.playing
     }
-    private fun seek(ms: Int) { clearSelection(); current = -1; player?.seekTo(ms.coerceAtLeast(0)) }
+
+    // Android 13+ asks once; without it the lock-screen controls may not show
+    private fun askNotifications() {
+        if (Build.VERSION.SDK_INT < 33 || prefs.getBoolean("askedNotifications", false)) return
+        prefs.edit().putBoolean("askedNotifications", true).apply()
+        if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != android.content.pm.PackageManager.PERMISSION_GRANTED)
+            requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 5)
+    }
+
+    private fun seek(ms: Int, sync: Boolean = true) {
+        clearSelection(); current = -1
+        if (sync) Playback.seek(ms) else player?.seekTo(ms.coerceAtLeast(0))
+    }
 
     private fun follow() {
         val p = player ?: return
@@ -836,13 +1055,21 @@ class MainActivity : Activity() {
         if (p.isPlaying && lastTick > 0) pending += minOf(tick - lastTick, 1000L)
         lastTick = if (p.isPlaying) tick else 0
         if (pending > 15000) flushStats()
-        lines.getOrNull(current)?.let { if (repeat && p.isPlaying && it.start >= 0 && now >= it.end) { p.seekTo(it.start); return } }
-        seekBar?.let { if (!it.isPressed) it.progress = now }
+        if (p.isPlaying && tick - lastSave > 5000) { lastSave = tick; savePosition() }   // resume point survives a kill in the background
+        lines.getOrNull(current)?.let { if (repeat && p.isPlaying && it.start >= 0 && now >= it.end) { p.seekTo(it.start); Playback.service?.sync(); return } }
+        if (shown) {
+            showPlay(p.isPlaying)                                // the lock screen or headphones may have changed it
+            window.decorView.keepScreenOn = p.isPlaying
+            if (p.isPlaying && selLine >= 0) clearSelection()
+            seekBar?.let { if (!it.isPressed) it.progress = now }
+        }
         val i = lines.indexOfLast { it.start in 0..now }
         if (i != current) {
             current = i
-            transcript.notifyDataSetChanged()
-            if (i >= 0 && !focused()) list?.smoothScrollToPositionFromTop(i, if (karaoke) list!!.height / 3 else 200)
+            if (shown) {
+                transcript.notifyDataSetChanged()
+                if (i >= 0 && !focused()) list?.smoothScrollToPositionFromTop(i, if (karaoke) list!!.height / 3 else 200)
+            }
         }
     }
 
@@ -898,10 +1125,13 @@ class MainActivity : Activity() {
 
     private fun refresh() { transcript.notifyDataSetChanged() }
 
-    private fun step(d: Int) {
+    private fun step(d: Int): Boolean {
         var i = current + d
         while (i in lines.indices && lines[i].start < 0) i += d
-        lines.getOrNull(i)?.let { if (it.start >= 0) seek(it.start) }
+        val l = lines.getOrNull(i) ?: return false
+        if (l.start < 0) return false
+        seek(l.start)
+        return true
     }
 
     private fun onWord(tv: TextView, x: Float, y: Float): Boolean {
@@ -921,9 +1151,9 @@ class MainActivity : Activity() {
             progressTintList = ColorStateList.valueOf(green); thumbTintList = ColorStateList.valueOf(green)
             setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) { if (user) seek(v) }
+                override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) { if (user) seek(v, false) }
                 override fun onStartTrackingTouch(b: SeekBar) {}
-                override fun onStopTrackingTouch(b: SeekBar) {}
+                override fun onStopTrackingTouch(b: SeekBar) { Playback.service?.sync() }
             })
         }
         root.addView(seekBar)
@@ -1087,6 +1317,11 @@ class MainActivity : Activity() {
         day.put("ms", day.optLong("ms") + pending)
         pending = 0
         saveStats()
+        val dayKey = dayFormat.format(java.util.Date())
+        if (day.optLong("ms") >= goalMinutes() * 60000L && prefs.getString("goalDay", "") != dayKey) {
+            prefs.edit().putString("goalDay", dayKey).apply()   // once per day
+            toast("Daily goal reached 🎉")
+        }
     }
 
     private fun markDone() {
@@ -1099,11 +1334,16 @@ class MainActivity : Activity() {
 
     private fun savePosition() {
         flushStats()
-        player?.let { val done = it.currentPosition > it.duration - 2000
-            put("pos", key, JSONObject().put("ms", if (done) 0 else it.currentPosition).put("dur", it.duration).put("done", done).put("at", System.currentTimeMillis())) }
+        try {
+            player?.let { val done = it.currentPosition > it.duration - 2000
+                put("pos", key, JSONObject().put("ms", if (done) 0 else it.currentPosition).put("dur", it.duration).put("done", done).put("at", System.currentTimeMillis())) }
+        } catch (e: IllegalStateException) { }                  // the player was already released
     }
-    private fun close() {
-        tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick); player?.release(); player = null; playIcon = null; seekBar = null
+    // end = false: only the player goes (another lesson is about to open); true: the lesson is over, service and notification too
+    private fun close(end: Boolean = true) {
+        tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick)
+        if (end) Playback.release() else Playback.drop()
+        playIcon = null; seekBar = null
         window.decorView.keepScreenOn = false
     }
 
@@ -1160,6 +1400,11 @@ class MainActivity : Activity() {
 }
 
 class Under(val color: Int)
+
+// a TextView that is as tall as it is wide, so a round background is a circle
+class SquareText(context: android.content.Context) : TextView(context) {
+    override fun onMeasure(widthSpec: Int, heightSpec: Int) = super.onMeasure(widthSpec, widthSpec)
+}
 
 class TermText(context: android.content.Context) : TextView(context) {
     private val pen = android.graphics.Paint()

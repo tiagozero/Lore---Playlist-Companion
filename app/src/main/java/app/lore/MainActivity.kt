@@ -134,6 +134,7 @@ class MainActivity : Activity() {
         else if (selLine >= 0) clearSelection()
         else if (player != null) { close(); browse() }
         else if (tab == 1 && openList != null) { openList = null; browse() }
+        else if (tab == 0 && homeView != 0) { homeView = 0; browse() }
         else if (tab != 0) { tab = 0; browse() }
         else if (stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
         else super.onBackPressed()
@@ -176,6 +177,10 @@ class MainActivity : Activity() {
     private val edge = Color.parseColor("#2A3033")
     private var seekBar: SeekBar? = null
     private fun fontIndex() = prefs.getInt("font", 0)
+    // Signature and Focus share one spacing; Midnight (also used by JSON/TXT lessons) has its own, default 1.15
+    private fun otherSpacing() = prefs.getFloat("spacing", 1.3f)
+    private fun midnightSpacing() = prefs.getFloat("spacingMidnight", 1.15f)
+    private fun lineSpacing() = if (theme == 0) midnightSpacing() else otherSpacing()
     private fun focused() = theme == 2 && lines.any { it.start >= 0 }
 
     private fun paint(root: View) {
@@ -257,6 +262,68 @@ class MainActivity : Activity() {
     }
 
     private var tab = 0
+    private var homeView = 0                                    // 0 Home, 1 all of Continue Studying, 2 all of My History
+
+    private fun folderOf(e: JSONObject) = e.getJSONArray("folder").let { f ->
+        (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) }
+    }
+
+    // Lessons you have opened, newest first. finished = false: started and not finished (Continue Studying).
+    // finished = true: completed lessons (My History).
+    private fun studyList(finished: Boolean): List<Pair<String, JSONObject>> {
+        val h = prefs.obj("history")
+        if (!prefs.getBoolean("historySeeded", false)) {         // keep the lesson that was played before history existed
+            prefs.obj("last").optJSONObject("item")?.let { e -> h.put(path(folderOf(e), e.getString("name")), e) }
+            prefs.edit().putString("history", h.toString()).putBoolean("historySeeded", true).apply()
+        }
+        val p = prefs.obj("pos")
+        return h.keys().asSequence().mapNotNull { k ->
+            val e = h.optJSONObject(k) ?: return@mapNotNull null
+            val s = p.optJSONObject(k) ?: return@mapNotNull null
+            if (s.optBoolean("done") != finished || (!finished && s.optInt("ms") <= 0)) null else Triple(k, e, s.optLong("at"))
+        }.sortedByDescending { it.third }.map { it.first to it.second }.toList()
+    }
+
+    private fun remember(audio: Doc, folder: List<Pair<String, String>>) {
+        val h = prefs.obj("history")
+        h.put(key, entry(audio, folder))
+        if (h.length() > 300) h.keys().asSequence().toList().sortedBy { h.getJSONObject(it).optLong("at") }
+            .take(h.length() - 300).forEach { h.remove(it) }
+        prefs.edit().putString("history", h.toString()).apply()
+    }
+
+    private fun forget(k: String, name: String) {
+        AlertDialog.Builder(this).setTitle("Remove “${name.dropLast(4)}”?")
+            .setMessage("It leaves Continue Studying and My History. Your progress stays saved.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove") { _, _ ->
+                prefs.edit().putString("history", prefs.obj("history").apply { remove(k) }.toString()).apply()
+                browse()
+            }.show()
+    }
+
+    private fun studyCard(into: LinearLayout, k: String, e: JSONObject) {
+        val queued = e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists"
+        lessonCard(into, k, e.getString("name"), e.optBoolean("plain"), { forget(k, e.getString("name")) }) { openSaved(e, queued) }
+    }
+
+    private fun divider(into: LinearLayout) = into.addView(View(this).apply { setBackgroundColor(edge) },
+        LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(10); bottomMargin = dp(18) })
+
+    private fun section(into: LinearLayout, title: String, finished: Boolean, limit: Int, view: Int, empty: String) {
+        val list = studyList(finished)
+        into.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(title, 18f, ink).apply { typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (list.isNotEmpty()) addView(label(if (list.size > limit) "See all (${list.size})" else "See all", 13f, green).apply {
+                typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                background = round(soft, 22); setPadding(dp(14), 0, dp(14), 0)
+                setOnClickListener { homeView = view; browse() }
+            }, LinearLayout.LayoutParams(-2, dp(36)))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(10) })
+        if (list.isEmpty()) into.addView(label(empty, 13f, muted).apply { setPadding(0, 0, 0, dp(6)) })
+        for ((k, e) in list.take(limit)) studyCard(into, k, e)
+    }
     private var filter = 0                                      // vocabulary level, 0 = all
     private var fromPlaylist = false
 
@@ -294,14 +361,14 @@ class MainActivity : Activity() {
         into.addView(c, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
     }
 
-    private fun lessonCard(into: LinearLayout, k: String, name: String, hold: () -> Unit, tap: () -> Unit) {
+    private fun lessonCard(into: LinearLayout, k: String, name: String, plain: Boolean, hold: () -> Unit, tap: () -> Unit) {
         val pos = prefs.obj("pos").optJSONObject(k)
         val ms = pos?.optInt("ms") ?: 0
         val length = pos?.optInt("dur") ?: 0
         val pct = if (pos?.optBoolean("done") == true) 100 else if (length > 0) (ms * 100L / length).toInt() else 0
         val count = saved.keys().asSequence().count { saved.getJSONObject(it).optString("lesson") == k }
         val course = k.substringBeforeLast('/', "Lesson").substringAfterLast('/')
-        card(into, R.drawable.ic_mic, name.dropLast(4), "$course · $count words",
+        card(into, if (plain) R.drawable.ic_book else R.drawable.ic_mic, name.dropLast(4), "$course · $count words",
             if (ms > 0) "Continue" else "Play", pct, hold, tap)
     }
 
@@ -572,7 +639,9 @@ class MainActivity : Activity() {
     private fun browse() {
         tree = mainTree
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
-        val title = (if (tab == 1) openList?.third else null) ?: listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
+        val title = (if (tab == 1) openList?.third else null)
+            ?: (if (tab == 0 && homeView == 1) "Continue Studying" else if (tab == 0 && homeView == 2) "My History" else null)
+            ?: listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
         when (tab) {
             0 -> home(body)
             1 -> playlist(body)
@@ -585,10 +654,10 @@ class MainActivity : Activity() {
                 card(body, R.drawable.ic_vocab, "Export", "Data or stats", "Export") { exportDialog() }
                 card(body, R.drawable.ic_cap, "Folder",
                     if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "Change") { folderDialog() }
-                card(body, R.drawable.ic_settings, "Font Style", "Size, font, spacing", "Edit") { fontDialog() }
+                card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "Edit") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "Change") { goalDialog() }
                 card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + " · JSON and TXT lessons always use Midnight", "Change") { themeDialog() }
-                body.addView(label("v26", 12f, muted))
+                body.addView(label("v29", 12f, muted))
             }
         }
         val root = column()
@@ -605,7 +674,7 @@ class MainActivity : Activity() {
                 })
                 addView(View(context).apply { setBackgroundColor(if (i == tab) green else Color.TRANSPARENT) },
                     LinearLayout.LayoutParams(-1, dp(3)))
-                setOnClickListener { if (i == 1 && tab == 1) openList = null; tab = i; browse() }
+                setOnClickListener { if (i == 1 && tab == 1) openList = null; if (i == 0) homeView = 0; tab = i; browse() }
             }
         }.toTypedArray()))
         paint(root)
@@ -619,28 +688,38 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (homeView != 0) {                                     // one section on its own page
+            card(body, R.drawable.ic_home, "Home", "Go back", "Back") { homeView = 0; browse() }
+            val all = studyList(homeView == 2)
+            if (all.isEmpty()) body.addView(label(if (homeView == 2) "No finished lessons yet." else "Nothing in progress.", 14f, muted))
+            for ((k, e) in all) studyCard(body, k, e)
+            return
+        }
         val goal = goalMinutes()
         val done = todayMs() / 60000
         card(body, R.drawable.ic_stats, "Daily goal",
             if (done >= goal) "Reached: $done of $goal min today" else "$done of $goal min today",
             "", pct = minOf(100L, done * 100 / goal).toInt()) { }
-        prefs.obj("last").optJSONObject("item")?.let { e ->
-            card(body, R.drawable.ic_mic, e.getString("name").dropLast(4), "Last played", "Continue") { openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists") }
-        }
+        divider(body)
+        section(body, "Continue Studying", false, 3, 1, "Lessons you start will wait here.")
+        divider(body)
+        section(body, "My History", true, 5, 2, "Lessons you finish will be listed here.")
+        divider(body)
+        body.addView(label("Library", 18f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(10)) })
         if (stack.size > 1) card(body, R.drawable.ic_cap, stack.last().second, "Go up one folder", "Back") {
             stack.removeAt(stack.lastIndex); browse()
         }
         val folder = stack.toList()
-        val here = layout(folder.last().first).first
+        val (here, hereTexts) = layout(folder.last().first)
         for (d in children(folder.last().first).filter { it.dir && plain(it.name) !in reserved } + here) {
             if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "Open") { stack.add(d.id to d.name); browse() }
-            else lessonCard(body, path(folder, d.name), d.name, {            }) { fromPlaylist = false; lesson(d, folder) }
+            else lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, hereTexts)), {            }) { fromPlaylist = false; lesson(d, folder) }
         }
     }
 
     private fun path(folder: List<Pair<String, String>>, name: String) = (folder.drop(1).map { it.second } + name).joinToString("/")
     private fun entry(d: Doc, folder: List<Pair<String, String>>) = JSONObject().put("id", d.id).put("name", d.name)
-        .put("tree", tree.toString())
+        .put("tree", tree.toString()).put("plain", plainText)
         .put("folder", JSONArray(folder.map { JSONArray(listOf(it.first, it.second)) })).put("at", System.currentTimeMillis())
 
     private fun openSaved(e: JSONObject, queued: Boolean, adopt: Boolean = false) {
@@ -741,10 +820,10 @@ class MainActivity : Activity() {
         tree = root
         val rootId = DC.getTreeDocumentId(root)
         card(body, R.drawable.ic_playlist, "All playlists", "Go back", "Back") { openList = null; browse() }
-        val episodes = layout(id).first
+        val (episodes, episodeTexts) = layout(id)
         if (episodes.isEmpty()) body.addView(label("No episodes in this playlist.", 14f, muted))
         val folder = listOf(rootId to "Playlists", id to name)
-        for (d in episodes) lessonCard(body, path(folder, d.name), d.name, {}) {
+        for (d in episodes) lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, episodeTexts)), {}) {
             tree = root; fromPlaylist = true; lesson(d, folder)
         }
         tree = mainTree
@@ -969,15 +1048,21 @@ class MainActivity : Activity() {
 
     private fun uri(d: Doc) = DC.buildDocumentUriUsingTree(tree!!, d.id)
 
+    // the text file that goes with a lesson's audio (srt/vtt first, then txt, then json)
+    private fun pickText(audio: Doc, texts: List<Doc>): Doc? {
+        val want = plain(audio.name.dropLast(4))
+        val order = listOf("srt", "vtt", "txt", "json")
+        return texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
+            .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
+    }
+    private fun isPlain(text: Doc?) = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
+
     private fun lesson(audio: Doc, folder: List<Pair<String, String>>, adopt: Boolean = false) {
         if (!adopt) close(false)                                // keep the playback service alive between lessons
         val (episodes, texts) = layout(folder.last().first)
         val stem = audio.name.dropLast(4)
-        val want = plain(stem)
-        val order = listOf("srt", "vtt", "txt", "json")
-        val text = texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
-            .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
-        plainText = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
+        val text = pickText(audio, texts)
+        plainText = isPlain(text)
         if (text == null) toast("No text file found for “$stem” (checked ${texts.size} files)")
         try {
             lines = text?.let { d ->
@@ -1006,6 +1091,7 @@ class MainActivity : Activity() {
             Playback.service?.update()
         } catch (e: Exception) { close(); toast("Can't open this lesson: ${e.message}"); return }
         put("last", "item", entry(audio, folder))
+        remember(audio, folder)
         current = -1
         val root = column()
         root.addView(row(TextView(this).apply { this.text = stem; textSize = 16f; setTextColor(ink); setPadding(32, 24, 32, 8) }))
@@ -1248,12 +1334,12 @@ class MainActivity : Activity() {
             }).apply {
                 text = s
                 val on = n == current
-                textSize = prefs.getInt("size", 18).toFloat() + if (focused()) 10 else if (karaoke && on) 8 else 0
+                textSize = prefs.getInt("size", 24).toFloat() + if (focused()) 10 else if (karaoke && on) 8 else 0
                 gravity = if (focused()) Gravity.CENTER else if (karaoke) Gravity.CENTER_HORIZONTAL else Gravity.START
                 minHeight = if (focused()) parent.height else 0
                 setPadding(32, 16, 32, 16)
                 setTypeface(fonts[fontIndex()].second, if (karaoke && on) Typeface.BOLD else Typeface.NORMAL)
-                setLineSpacing(0f, prefs.getFloat("spacing", 1f))
+                setLineSpacing(0f, lineSpacing())
                 setBackgroundColor(if (on && !focused() && !karaoke) soft else Color.TRANSPARENT)
                 setTextColor(if (karaoke && on) green else ink)
                 alpha = if (karaoke && !on) 0.35f else 1f
@@ -1344,28 +1430,116 @@ class MainActivity : Activity() {
         dialog.show()
     }
 
+    // a row of pill options; the picked one is filled green
+    private fun segmented(options: List<String>, picked: () -> Int, faces: List<Typeface?> = emptyList(), pick: (Int) -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply { background = round(page, 12).apply { setStroke(dp(1), edge) }; setPadding(dp(3), dp(3), dp(3), dp(3)) }
+        val chips = options.mapIndexed { i, name ->
+            label(name, 14f, ink).apply { gravity = Gravity.CENTER; setPadding(dp(8), dp(10), dp(8), dp(10)); faces.getOrNull(i)?.let { typeface = it } }
+        }
+        fun paintChips() = chips.forEachIndexed { i, c ->
+            val on = i == picked()
+            c.background = if (on) round(soft, 9).apply { setStroke(dp(1), green) } else null
+            c.setTextColor(if (on) green else muted)
+            c.typeface = Typeface.create(c.typeface, if (on) Typeface.BOLD else Typeface.NORMAL)
+        }
+        chips.forEachIndexed { i, c ->
+            c.setOnClickListener { pick(i); paintChips() }
+            box.addView(c, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        paintChips()
+        return box
+    }
+
     private fun fontDialog() {
-        val body = column().apply { setPadding(48, 16, 48, 16) }
-        val sample = TextView(this).apply { text = "The quick brown fox jumps over the lazy dog. This is how your lesson text will look."; setPadding(0, 0, 0, 32) }
+        val body = column().apply { setPadding(dp(20), dp(8), dp(20), dp(4)) }
+        var previewMidnight = chosenTheme == 0                   // which spacing the preview shows
+        val sample = TextView(this).apply {
+            text = "The quick brown fox jumps over the lazy dog. This is how your lesson text will look on the page."
+            setTextColor(ink)
+        }
+        val previewTag = label("", 11f, muted).apply { setPadding(0, 0, 0, dp(6)) }
+        val sizeValue = label("", 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+        val midValue = label("", 13f, green).apply { typeface = Typeface.DEFAULT_BOLD }
         fun refresh() {
-            sample.textSize = prefs.getInt("size", 18).toFloat()
+            sample.textSize = prefs.getInt("size", 24).toFloat()
             sample.typeface = fonts[fontIndex()].second
-            sample.setLineSpacing(0f, prefs.getFloat("spacing", 1f))
+            sample.setLineSpacing(0f, if (previewMidnight) midnightSpacing() else otherSpacing())
+            previewTag.text = if (previewMidnight) "PREVIEW · MIDNIGHT SPACING" else "PREVIEW · SIGNATURE / FOCUS SPACING"
+            sizeValue.text = "${prefs.getInt("size", 24)}"
+            midValue.text = "%.2f×".format(midnightSpacing())
             this@MainActivity.refresh()
         }
-        fun size(step: Int) {
-            prefs.edit().putInt("size", (prefs.getInt("size", 18) + step).coerceIn(12, 32)).apply(); refresh()
+        fun section(title: String, hint: String? = null) = column().apply {
+            setPadding(0, dp(18), 0, dp(8))
+            addView(label(title.uppercase(), 11f, muted).apply { typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f })
+            hint?.let { addView(label(it, 12f, muted).apply { setPadding(0, dp(2), 0, 0) }) }
         }
-        body.addView(sample)
-        body.addView(row(button("A−") { size(-2) }, button("A+") { size(2) }))
-        body.addView(row(*fonts.mapIndexed { i, f ->
-            button(f.first) { prefs.edit().putInt("font", i).apply(); refresh() }
-        }.toTypedArray()))
-        body.addView(row(*listOf("Tight" to 1f, "Medium" to 1.3f, "Wide" to 1.6f).map { (name, value) ->
-            button(name) { prefs.edit().putFloat("spacing", value).apply(); refresh() }
-        }.toTypedArray()))
+        fun step(delta: Int) = label(if (delta < 0) "A−" else "A+", 16f, green).apply {
+            gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD
+            background = round(soft, 12)
+            setOnClickListener { prefs.edit().putInt("size", (prefs.getInt("size", 24) + delta).coerceIn(12, 32)).apply(); refresh() }
+        }
+
+        // preview
+        body.addView(column().apply {
+            background = round(page, 14).apply { setStroke(dp(1), edge) }
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+            addView(previewTag); addView(sample)
+        })
+
+        // size
+        body.addView(section("Size"))
+        body.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(step(-2), LinearLayout.LayoutParams(dp(56), dp(44)))
+            addView(sizeValue, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(step(2), LinearLayout.LayoutParams(dp(56), dp(44)))
+        })
+
+        // font
+        body.addView(section("Font"))
+        body.addView(segmented(fonts.map { it.first }, { fontIndex() }, fonts.map { it.second }) { prefs.edit().putInt("font", it).apply(); refresh() })
+
+        // Midnight line spacing: fine control, 1.00x to 2.40x
+        body.addView(section("Midnight line spacing", "Also used by JSON and TXT lessons"))
+        body.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("Tight", 12f, muted))
+            addView(SeekBar(this@MainActivity).apply {
+                max = 28
+                progress = Math.round((midnightSpacing() - 1f) / 0.05f).coerceIn(0, 28)
+                progressTintList = ColorStateList.valueOf(green)
+                thumbTintList = ColorStateList.valueOf(green)
+                progressBackgroundTintList = ColorStateList.valueOf(edge)
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) {
+                        if (!user) return
+                        prefs.edit().putFloat("spacingMidnight", 1f + v * 0.05f).apply()
+                        previewMidnight = true; refresh()
+                    }
+                    override fun onStartTrackingTouch(b: SeekBar) {}
+                    override fun onStopTrackingTouch(b: SeekBar) {}
+                })
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(label("Wide", 12f, muted))
+            addView(midValue.apply { setPadding(dp(12), 0, 0, 0) })
+        })
+
+        // Signature / Focus spacing
+        val presets = listOf("Tight" to 1f, "Medium" to 1.3f, "Wide" to 1.6f)
+        body.addView(section("Signature and Focus spacing"))
+        body.addView(segmented(presets.map { it.first }, { presets.indexOfFirst { Math.abs(it.second - otherSpacing()) < 0.01f }.let { i -> if (i < 0) 0 else i } }) {
+            prefs.edit().putFloat("spacing", presets[it].second).apply()
+            previewMidnight = false; refresh()
+        })
+
         refresh()
-        AlertDialog.Builder(this).setTitle("Text settings").setView(body).setPositiveButton("Done", null).show()
+        val dialog = AlertDialog.Builder(this).setTitle("Text settings")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setPositiveButton("Done", null).create()
+        dialog.window?.setBackgroundDrawable(round(surface, 20))
+        dialog.setOnDismissListener { if (tab == 4) browse() }
+        dialog.show()
     }
 
     private fun android.content.SharedPreferences.obj(name: String) = JSONObject(getString(name, "{}")!!)

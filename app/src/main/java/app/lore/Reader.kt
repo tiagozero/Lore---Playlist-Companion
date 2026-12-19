@@ -135,6 +135,15 @@ class ReaderView(context: Context) : View(context) {
     fun setActive(a: Int, b: Int) { curA = a; curB = b; invalidate() }
     fun setSelection(a: Int, b: Int) { selA = a; selB = b; invalidate() }
 
+    // where the selection sits, in this view's own coordinates: the top of its first line and the bottom of its last
+    fun selectionSpan(): IntArray? {
+        if (!built || lines.isEmpty() || selA < 0 || selB <= selA) return null
+        val a = lines[lineAt(selA)]
+        val b = lines[lineAt(selB - 1)]
+        val off = if (paged) pageTop[page.coerceIn(0, pc - 1)] else 0f
+        return intArrayOf((a.top + topPad - off).toInt(), (b.top + b.h + topPad - off).toInt())
+    }
+
     private fun paintOf(kind: Int): TextPaint = when (kind) { 0 -> titleP; 1 -> byP; else -> body }
 
     override fun onMeasure(ws: Int, hs: Int) {

@@ -198,21 +198,22 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (reader != null && rSettings?.visibility == View.VISIBLE) rHideAll()
+        if (opening) { opening = false; openToken++; browse() }      // cancel a lesson that is still opening
+        else if (reader != null && rSettings?.visibility == View.VISIBLE) rHideAll()
         else if (reviewing) leaveReview()
-        else if (selLine >= 0) clearSelection()
+        else if (selLine >= 0) closeTip()
         else if (player != null) { close(); browse() }
         else if (tab == 1 && openList != null) { openList = null; browse() }
+        else if (tab == 0 && homeView == 3 && stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
         else if (tab == 0 && homeView != 0) { homeView = 0; browse() }
         else if (tab != 0) { tab = 0; browse() }
-        else if (stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
         else super.onBackPressed()
     }
 
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
     private fun row(vararg v: View) = LinearLayout(this).apply { v.forEach { addView(it, LinearLayout.LayoutParams(0, -2, 1f)) } }
     private fun button(label: String, action: (Button) -> Unit) = Button(this).apply { text = label; setOnClickListener { action(this) } }
-    private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_LONG).show()
+    private fun toast(s: String) = runOnUiThread { Toast.makeText(this, s, Toast.LENGTH_LONG).show() }   // safe from background threads too
 
     private fun open(uri: Uri) {
         tree = uri
@@ -220,22 +221,31 @@ class MainActivity : Activity() {
         browse()
     }
 
-    private fun children(id: String): List<Doc> {
+    // Folder listings come from the storage provider and can take 100+ ms each. They are kept for 30 s, so
+    // opening a lesson right after its folder was shown does not list the folders again.
+    private val kidsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Doc>>>()
+    private val digits = Regex("\\d+")
+    private fun children(id: String, root: Uri = tree!!): List<Doc> {
+        val ck = "$root|$id"
+        kidsCache[ck]?.let { if (System.currentTimeMillis() - it.first < 30000) return it.second }
         val out = mutableListOf<Doc>()
+        var ok = true
         val cols = arrayOf(DC.Document.COLUMN_DOCUMENT_ID, DC.Document.COLUMN_DISPLAY_NAME, DC.Document.COLUMN_MIME_TYPE)
         try {
-            contentResolver.query(DC.buildChildDocumentsUriUsingTree(tree!!, id), cols, null, null, null)?.use {
+            contentResolver.query(DC.buildChildDocumentsUriUsingTree(root, id), cols, null, null, null)?.use {
                 while (it.moveToNext()) out.add(Doc(it.getString(0), it.getString(1), it.getString(2) == DC.Document.MIME_TYPE_DIR))
             }
-        } catch (e: Exception) { toast("Can't read the folder. Choose it again.") }
+        } catch (e: Exception) { ok = false; toast("Can't read the folder. Choose it again.") }
         // natural order: 2 before 10
-        return out.sortedBy { d -> Regex("\\d+").replace(d.name.lowercase()) { it.value.padStart(8, '0') } }
+        val sorted = out.sortedBy { d -> digits.replace(d.name.lowercase()) { it.value.padStart(8, '0') } }
+        if (ok) kidsCache[ck] = System.currentTimeMillis() to sorted
+        return sorted
     }
 
-    private val themes = arrayOf("Midnight", "Signature", "Focus", "Reader")
+    private val themes = arrayOf("Midnight", "Signature", "Focus", "Lithium")
     private val chosenTheme get() = prefs.getInt("theme", 1)     // the one picked in Settings
-    private var plainText = false                               // this lesson's text is JSON/TXT: no timing, so Midnight only
-    private val theme get() = if (plainText && chosenTheme != 3) 0 else chosenTheme   // Reader also shows JSON/TXT lessons: it needs no timing
+    private var plainText = false                               // this lesson's text is JSON/TXT: no timing, so Lithium only
+    private val theme get() = if (plainText) 3 else chosenTheme   // JSON/TXT lessons have no timing: they always open in Lithium, which needs none
     private val karaoke get() = theme == 1
     private val green = Color.parseColor("#34D399")
     private val page = Color.parseColor("#111416")
@@ -332,7 +342,7 @@ class MainActivity : Activity() {
     }
 
     private var tab = 0
-    private var homeView = 0                                    // 0 Home, 1 all of Continue Studying, 2 all of My History
+    private var homeView = 0                                    // 0 Home, 1 all of Continue Studying, 2 My History page, 3 Library page
 
     private fun folderOf(e: JSONObject) = e.getJSONArray("folder").let { f ->
         (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) }
@@ -346,7 +356,7 @@ class MainActivity : Activity() {
             prefs.obj("last").optJSONObject("item")?.let { e -> h.put(path(folderOf(e), e.getString("name")), e) }
             prefs.edit().putString("history", h.toString()).putBoolean("historySeeded", true).apply()
         }
-        val p = prefs.obj("pos")
+        val p = posAll()
         return h.keys().asSequence().mapNotNull { k ->
             val e = h.optJSONObject(k) ?: return@mapNotNull null
             val s = p.optJSONObject(k) ?: return@mapNotNull null
@@ -394,6 +404,17 @@ class MainActivity : Activity() {
         if (list.isEmpty()) into.addView(label(empty, 13f, muted).apply { setPadding(0, 0, 0, dp(6)) })
         for ((k, e) in list.take(limit)) studyCard(into, k, e)
     }
+    // the progress store and the saved words are read once per screen, not once per lesson card
+    private var posCache: JSONObject? = null
+    private var wordCounts: Map<String, Int>? = null
+    private var libToken = 0
+    private fun posAll() = posCache ?: prefs.obj("pos").also { posCache = it }
+    private fun counts() = wordCounts ?: HashMap<String, Int>().also { m ->
+        for (w in saved.keys()) { val l = saved.getJSONObject(w).optString("lesson"); m[l] = (m[l] ?: 0) + 1 }
+        wordCounts = m
+    }
+    private fun ripple(base: android.graphics.drawable.Drawable, radius: Int): android.graphics.drawable.Drawable =
+        android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x3334D399), base, round(Color.WHITE, radius))
     private var filter = 0                                      // vocabulary level, 0 = all
     private var fromPlaylist = false
 
@@ -404,42 +425,51 @@ class MainActivity : Activity() {
         setImageResource(res); setColorFilter(color); scaleType = ImageView.ScaleType.FIT_CENTER
     }
 
+    // rounded progress bar: grey track, green fill, same as the demo
+    private fun bar(pct: Int) = LinearLayout(this).apply {
+        weightSum = 100f
+        background = round(Color.parseColor("#2F363A"), 6)
+        clipToOutline = true
+        addView(View(context).apply { background = round(green, 6) }, LinearLayout.LayoutParams(0, -1, pct.coerceIn(0, 100).toFloat()))
+    }
+
+    // big = taller card with a larger icon and text, chevron = arrow on the right for cards that open a page
     private fun card(into: LinearLayout, image: Int, title: String, sub: String, action: String,
-                     pct: Int? = null, hold: (() -> Unit)? = null, tap: () -> Unit) {
+                     pct: Int? = null, hold: (() -> Unit)? = null, big: Boolean = false, chevron: Boolean = false, tap: () -> Unit) {
+        val pad = if (big) 18 else 12
         val c = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            background = round(surface).apply { setStroke(dp(1), edge) }
-            setPadding(dp(12), dp(12), dp(12), dp(12))
+            background = ripple(round(surface).apply { setStroke(dp(1), edge) }, 14)
+            setPadding(dp(pad), dp(pad), dp(pad), dp(pad))
             setOnClickListener { tap() }
             hold?.let { h -> setOnLongClickListener { h(); true } }
         }
-        c.addView(icon(image, green).apply { background = round(soft, 12); setPadding(dp(10), dp(10), dp(10), dp(10)) },
-            LinearLayout.LayoutParams(dp(42), dp(42)))
-        val text = column().apply { setPadding(dp(12), 0, dp(12), 0) }
-        text.addView(label(title, 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
-        if (sub.isNotEmpty()) text.addView(label(sub, 12f, muted))
-        if (pct != null) text.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            progress = pct
-            progressTintList = ColorStateList.valueOf(green)
-            progressBackgroundTintList = ColorStateList.valueOf(muted)
-        }, LinearLayout.LayoutParams(-1, dp(12)))
+        val box = if (big) 56 else 42
+        val inset = if (big) 14 else 10
+        c.addView(icon(image, green).apply { background = round(soft, if (big) 16 else 12); setPadding(dp(inset), dp(inset), dp(inset), dp(inset)) },
+            LinearLayout.LayoutParams(dp(box), dp(box)))
+        val text = column().apply { setPadding(dp(if (big) 16 else 12), 0, dp(12), 0) }
+        text.addView(label(title, if (big) 18f else 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
+        if (sub.isNotEmpty()) text.addView(label(sub, if (big) 13f else 12f, muted))
+        if (pct != null) text.addView(bar(pct), LinearLayout.LayoutParams(-1, dp(12)).apply { topMargin = dp(6) })
         c.addView(text, LinearLayout.LayoutParams(0, -2, 1f))
         if (action.isNotEmpty()) c.addView(label(action, 13f, green).apply {
             typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
             background = round(soft, 22); setPadding(dp(12), 0, dp(12), 0)
         }, LinearLayout.LayoutParams(-2, dp(44)))
+        if (chevron) c.addView(icon(R.drawable.ic_chev, muted).apply { rotation = 180f }, LinearLayout.LayoutParams(dp(22), dp(22)))
         into.addView(c, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
     }
 
     private fun lessonCard(into: LinearLayout, k: String, name: String, plain: Boolean, hold: () -> Unit, tap: () -> Unit) {
-        val pos = prefs.obj("pos").optJSONObject(k)
+        val pos = posAll().optJSONObject(k)
         val ms = pos?.optInt("ms") ?: 0
         val length = pos?.optInt("dur") ?: 0
         val pct = if (pos?.optBoolean("done") == true) 100 else if (length > 0) (ms * 100L / length).toInt() else 0
-        val count = saved.keys().asSequence().count { saved.getJSONObject(it).optString("lesson") == k }
+        val count = counts()[k] ?: 0
         val course = k.substringBeforeLast('/', "Lesson").substringAfterLast('/')
         card(into, if (plain) R.drawable.ic_book else R.drawable.ic_mic, name.dropLast(4), "$course · $count words",
-            "", pct, hold, tap)                                 // no button: tapping the card opens the lesson
+            "", pct, hold, tap = tap)                           // no button: tapping the card opens the lesson
     }
 
     private class Term(val parts: List<String>, val separable: Boolean, val translation: String, val lemma: String)
@@ -593,20 +623,32 @@ class MainActivity : Activity() {
     private var anchor = 0
     private var tip: PopupWindow? = null
 
+    private var resumeAfterTip = false          // audio was playing when the lookup opened
+    private var tipFull = false                 // the lookup opens compact; "More" opens it full
+    private var tipRedo: (() -> Unit)? = null   // draws the current lookup again (compact <-> full)
+
+    // the person closed the lookup (✕, Close, a level, a tap elsewhere): carry on with the audio
+    private fun closeTip() {
+        val go = resumeAfterTip
+        clearSelection()
+        if (go && player?.isPlaying == false) toggle()
+    }
+
     private fun clearSelection() {
+        resumeAfterTip = false; tipFull = false; tipRedo = null
         tip?.dismiss(); tip = null
         if (reader != null) rCloseLookup()
         if (selLine >= 0) { selLine = -1; refresh() }
     }
 
     private fun select(view: TextView?, line: Int, k: Int, spanEnd: Int) {
-        if (player?.isPlaying == true) toggle()
+        if (player?.isPlaying == true) { toggle(); resumeAfterTip = true }
         val found = matches(lines[line].text)
         if (line != selLine) {
             selLine = line
             anchor = k; selFrom = k; selTo = k
         } else if (k in selFrom..selTo) {
-            if (selFrom == selTo) { clearSelection(); return }
+            if (selFrom == selTo) { closeTip(); return }
             anchor = k; selFrom = k; selTo = k           // tap inside a phrase: just that word
         } else {
             selFrom = minOf(anchor, k); selTo = maxOf(anchor, k)
@@ -642,25 +684,36 @@ class MainActivity : Activity() {
             background = round(surface).apply { setStroke(dp(1), blue) }
             setPadding(dp(14), dp(12), dp(14), dp(14))
         }
-        box.addView(row(label(shown, 21f, ink).apply { typeface = Typeface.DEFAULT_BOLD },
-            label("✕", 18f, muted).apply { gravity = Gravity.END; setOnClickListener { clearSelection() } }))
         val width = resources.displayMetrics.widthPixels - dp(24)
-        val meaningView = label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 16f, ink).apply { setPadding(0, dp(6), 0, dp(12)) }
-        meaningView.measure(View.MeasureSpec.makeMeasureSpec(width - dp(24), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
-        val tall = (resources.displayMetrics.heightPixels * 0.34f).toInt()
-        box.addView(ScrollView(this).apply { addView(meaningView) }, LinearLayout.LayoutParams(-1, meaningView.measuredHeight.coerceIn(dp(110), tall)))
         fun save(n: Int) {
             put("words", key, JSONObject().put("def", old?.optString("def")?.ifBlank { null } ?: meaning).put("level", n)
                 .put("lesson", this@MainActivity.key).put("at", System.currentTimeMillis()))
             saved = merged()
-            clearSelection()
+            closeTip()
             toast(if (n == 0) "Ignored “$key”" else "Saved “$key” at level $n")
         }
-        if (view == null) {                                     // Reader theme: the same lookup, as a sheet from the bottom
+        tipRedo = { showTip(view, offset, shown, term) }
+        if (view == null) {                                     // Lithium theme: compact card by the word, or the full sheet from the bottom
             val here = if (selFrom == selTo) matches(lines[selLine].text).firstOrNull { selFrom in it.second }?.first else null
             readerLookup(shown, meaning, old?.optInt("level", 1), here, { n -> save(n) }, { selectPhrase(null, offset) })
             return
         }
+        if (!tipFull) {                                         // compact: word, short meaning, five levels, right by the word
+            box.setPadding(dp(12), dp(8), dp(12), dp(4))
+            compactTip(box, shown, meaning, old?.optInt("level", 1), ink, muted, { solid(it) }, { save(it) }, { tipFull = true; tipRedo?.invoke() }, { closeTip() })
+            placeTip(view, offset, box, width)
+            return
+        }
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(shown, 21f, ink).apply { typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(label("Less ⌃", 13f, muted).apply { setPadding(dp(10), dp(6), dp(10), dp(6)); setOnClickListener { tipFull = false; tipRedo?.invoke() } })
+            addView(label("✕", 18f, muted).apply { setPadding(dp(6), dp(4), 0, dp(4)); setOnClickListener { closeTip() } })
+        })
+        val meaningView = label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 16f, ink).apply { setPadding(0, dp(6), 0, dp(12)) }
+        meaningView.measure(View.MeasureSpec.makeMeasureSpec(width - dp(24), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val tall = (resources.displayMetrics.heightPixels * 0.34f).toInt()
+        box.addView(ScrollView(this).apply { addView(meaningView) }, LinearLayout.LayoutParams(-1, meaningView.measuredHeight.coerceIn(dp(110), tall)))
         // round level buttons with a little space between them
         box.addView(LinearLayout(this).apply {
             (1..5).forEach { n ->
@@ -686,6 +739,11 @@ class MainActivity : Activity() {
         if (phraseHere != null) box.addView(label("Phrase: ${phraseHere.parts.joinToString(" ")} ›", 14f, blue).apply {
             setPadding(0, dp(10), 0, dp(4)); setOnClickListener { selectPhrase(view, offset) }
         })
+        placeTip(view, offset, box, width)
+    }
+
+    // the lookup opens below the tapped line, or above it when there is no room
+    private fun placeTip(view: TextView, offset: Int, box: LinearLayout, width: Int) {
         box.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
         val layout = view.layout ?: return
         val line = layout.getLineForOffset(offset)
@@ -696,6 +754,40 @@ class MainActivity : Activity() {
         tip = PopupWindow(box, width, -2).apply { showAtLocation(window.decorView, Gravity.NO_GRAVITY, dp(12), maxOf(y, dp(8))) }
     }
 
+    // the short meaning: the translation and the first sense with its example
+    private fun compactMeaning(m: String): String {
+        val seen = HashSet<String>()
+        return m.split("\n\n").first().lines().map { it.trim().removePrefix("• ") }.filter { it.isNotBlank() && seen.add(it) }.joinToString("\n")
+    }
+
+    // the compact lookup, shared by every theme: word, short meaning, five level buttons
+    private fun compactTip(box: LinearLayout, shown: String, meaning: String, level: Int?, ink: Int, muted: Int,
+                           fill: (Int) -> Int, save: (Int) -> Unit, more: () -> Unit, close: () -> Unit, face: Typeface? = null) {
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(shown, 18f, ink).apply { typeface = face ?: Typeface.DEFAULT_BOLD; maxLines = 1; ellipsize = TextUtils.TruncateAt.END }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(label("More ⌄", 13f, muted).apply { contentDescription = "Show the full lookup"; setPadding(dp(10), dp(4), dp(10), dp(4)); setOnClickListener { more() } })
+            addView(label("✕", 17f, muted).apply { contentDescription = "Close"; setPadding(dp(6), dp(4), 0, dp(4)); setOnClickListener { close() } })
+        })
+        val mv = label(compactMeaning(meaning).ifEmpty { "No definition found. Tap another word to extend." }, 14f, ink).apply { setPadding(0, dp(2), 0, dp(8)) }
+        mv.measure(View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels - dp(48), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        box.addView(ScrollView(this).apply { addView(mv) }, LinearLayout.LayoutParams(-1, mv.measuredHeight.coerceAtMost(dp(120))))
+        box.addView(LinearLayout(this).apply {
+            (1..5).forEach { n ->
+                val cur = level == n
+                addView(FrameLayout(this@MainActivity).apply {
+                    addView(TextView(this@MainActivity).apply {
+                        text = if (cur) "$n ✓" else "$n"
+                        textSize = 15f; setTextColor(if (n <= 2) Color.BLACK else ink); gravity = Gravity.CENTER
+                        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(fill(n)); if (cur) setStroke(dp(2), ink) }
+                        contentDescription = "Level $n"
+                        setOnClickListener { save(n) }
+                    }, FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(0, dp(46), 1f))
+            }
+        })
+    }
+
     private class Src(val tree: Uri, val id: String, val at: Long)
     private val reserved = listOf("terms", "audios", "audio", "textfiles", "textfile", "text", "texts", "subtitles", "transcripts")
 
@@ -704,19 +796,20 @@ class MainActivity : Activity() {
     private fun dirNamed(kids: List<Doc>, vararg names: String) = kids.firstOrNull { it.dir && plain(it.name) in names }
 
     // Folder/Audios + Folder/Text-files; folders without Audios keep MP3s and text side by side
-    private fun layout(folderId: String): Pair<List<Doc>, List<Doc>> {
-        val kids = children(folderId)
+    private fun layout(folderId: String, root: Uri = tree!!): Pair<List<Doc>, List<Doc>> {
+        val kids = children(folderId, root)
         val textDirs = kids.filter { it.dir && plain(it.name) in listOf("textfiles", "textfile", "text", "texts", "subtitles", "transcripts") }
-        val texts = kids.filter { !it.dir } + textDirs.flatMap { children(it.id) }
+        val texts = kids.filter { !it.dir } + textDirs.flatMap { children(it.id, root) }
         val audios = dirNamed(kids, "audios", "audio") ?: return kids.filter { !it.dir && it.name.endsWith(".mp3", true) } to texts
-        return children(audios.id).filter { !it.dir && it.name.endsWith(".mp3", true) } to texts
+        return children(audios.id, root).filter { !it.dir && it.name.endsWith(".mp3", true) } to texts
     }
 
     private fun browse() {
+        posCache = null; wordCounts = null; libToken++            // fresh numbers for this screen
         tree = mainTree
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
         val title = (if (tab == 1) openList?.third else null)
-            ?: (if (tab == 0 && homeView == 1) "Continue Studying" else if (tab == 0 && homeView == 2) "My History" else null)
+            ?: (if (tab == 0 && homeView == 1) "Continue Studying" else if (tab == 0 && homeView == 2) "My History" else if (tab == 0 && homeView == 3) "Library" else null)
             ?: listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[tab]
         when (tab) {
             0 -> home(body)
@@ -732,12 +825,22 @@ class MainActivity : Activity() {
                     if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "") { folderDialog() }
                 card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "") { goalDialog() }
-                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + (if (chosenTheme == 3) " · text settings are under Aa in the lesson" else " · JSON and TXT lessons always use Midnight"), "") { themeDialog() }
+                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + (if (chosenTheme == 3) " · text settings are under Aa in the lesson" else " · JSON and TXT lessons always use Lithium"), "") { themeDialog() }
                 body.addView(label("v32", 12f, muted))
             }
         }
         val root = column()
-        root.addView(label(title, 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(dp(18), dp(18), dp(18), dp(8)) })
+        val titleView = label(title, 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD }
+        if (tab == 0 && homeView == 0 && tree != null) {
+            root.addView(LinearLayout(this).apply {                       // Home: title on the left, History and Library chips on the right
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(18), dp(18), dp(18), dp(8))
+                addView(titleView, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(headerChips())
+            })
+        } else {
+            root.addView(titleView.apply { setPadding(dp(18), dp(18), dp(18), dp(8)) })
+        }
         root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
         val icons = listOf(R.drawable.ic_home, R.drawable.ic_playlist, R.drawable.ic_vocab, R.drawable.ic_stats, R.drawable.ic_settings)
@@ -764,6 +867,11 @@ class MainActivity : Activity() {
             }
             return
         }
+        if (homeView == 3) {                                     // Library on its own page
+            card(body, R.drawable.ic_home, "Home", "Go back", "Back") { homeView = 0; browse() }
+            library(body)
+            return
+        }
         if (homeView != 0) {                                     // one section on its own page
             card(body, R.drawable.ic_home, "Home", "Go back", "Back") { homeView = 0; browse() }
             val all = studyList(homeView == 2)
@@ -773,24 +881,176 @@ class MainActivity : Activity() {
         }
         val goal = goalMinutes()
         val done = todayMs() / 60000
-        card(body, R.drawable.ic_stats, "Daily goal",
-            if (done >= goal) "Reached: $done of $goal min today" else "$done of $goal min today",
-            "", pct = minOf(100L, done * 100 / goal).toInt()) { }
-        divider(body)
-        section(body, "Continue Studying", false, 3, 1, "Lessons you start will wait here.")
-        divider(body)
-        section(body, "My History", true, 5, 2, "Lessons you finish will be listed here.")
-        divider(body)
-        body.addView(label("Library", 18f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(10)) })
+        body.addView(LinearLayout(this).apply {                  // top line: today + goal minutes, thin bar under it
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label("Today", 14f, muted), LinearLayout.LayoutParams(0, -2, 1f))
+            addView(label("$done / $goal min", 14f, green).apply { typeface = Typeface.DEFAULT_BOLD })
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+        body.addView(bar(minOf(100L, done * 100 / goal).toInt()), LinearLayout.LayoutParams(-1, dp(8)))
+
+        val going = studyList(false)                             // Continue Studying: newest as the big card, then 5 more (6 at most)
+        if (going.isEmpty()) {
+            body.addView(label("Lessons you start will wait here.", 14f, muted).apply { setPadding(0, dp(22), 0, dp(10)) })
+        } else {
+            val (k0, e0) = going.first()
+            val queued0 = e0.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists"
+            val hero = column().apply {
+                background = ripple(GradientDrawable(GradientDrawable.Orientation.TL_BR, intArrayOf(Color.parseColor("#1F6F52"), Color.parseColor("#12332A"))).apply { cornerRadius = dp(24).toFloat() }, 24)
+                setPadding(dp(22), dp(22), dp(22), dp(22))
+                setOnClickListener { openSaved(e0, queued0) }
+                setOnLongClickListener { forget(k0, e0.getString("name")); true }
+            }
+            hero.addView(label("Pick up where you left off", 12f, Color.parseColor("#A8E6CD")))
+            hero.addView(label(e0.getString("name").dropLast(4), 26f, Color.parseColor("#EEF5F1")).apply {
+                typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(6), 0, dp(4))
+            })
+            hero.addView(label("${k0.substringBeforeLast('/', "Lesson").substringAfterLast('/')} · ${progressOf(k0)}% listened", 13f, Color.parseColor("#BFE9D8")).apply { setPadding(0, 0, 0, dp(14)) })
+            hero.addView(bar(progressOf(k0)), LinearLayout.LayoutParams(-1, dp(8)))
+            hero.addView(label("Resume", 15f, Color.parseColor("#06231A")).apply {
+                typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                background = round(green, 14)
+                setOnClickListener { openSaved(e0, queued0) }
+            }, LinearLayout.LayoutParams(-1, dp(48)).apply { topMargin = dp(18) })
+            body.addView(hero, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(16); bottomMargin = dp(22) })
+
+            val more = going.drop(1).take(5)
+            if (more.isNotEmpty()) {
+                body.addView(LinearLayout(this).apply {
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(label("Also in progress", 13f, muted), LinearLayout.LayoutParams(0, -2, 1f))
+                    if (going.size > 6) addView(label("See all (${going.size})", 13f, green).apply {
+                        typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+                        background = round(soft, 22); setPadding(dp(14), 0, dp(14), 0)
+                        setOnClickListener { homeView = 1; browse() }
+                    }, LinearLayout.LayoutParams(-2, dp(36)))
+                }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(4) })
+                for ((k, e) in more) {
+                    val queued = e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists"
+                    val rowView = column().apply {
+                        setPadding(0, dp(12), 0, dp(12))
+                        setOnClickListener { openSaved(e, queued) }
+                        setOnLongClickListener { forget(k, e.getString("name")); true }
+                    }
+                    rowView.addView(label(e.getString("name").dropLast(4), 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(7)) })
+                    rowView.addView(bar(progressOf(k)), LinearLayout.LayoutParams(-1, dp(8)))
+                    body.addView(rowView)
+                    body.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
+                }
+            }
+        }
+    }
+
+    private fun progressOf(k: String): Int {
+        val pos = posAll().optJSONObject(k)
+        val length = pos?.optInt("dur") ?: 0
+        return if (pos?.optBoolean("done") == true) 100 else if (length > 0) ((pos?.optInt("ms") ?: 0) * 100L / length).toInt() else 0
+    }
+
+    // Home header: two small chips on the right of the title. They open My History and Library on their own pages.
+    private fun headerChips(): LinearLayout {
+        fun chip(text: String, tap: () -> Unit) = label(text, 13f, green).apply {
+            typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
+            background = ripple(round(soft, 22).apply { setStroke(dp(1), Color.parseColor("#2F4A3F")) }, 22)
+            setPadding(dp(16), 0, dp(16), 0)
+            setOnClickListener { tap() }
+        }
+        return LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(chip("My History") { homeView = 2; browse() }, LinearLayout.LayoutParams(-2, dp(40)).apply { rightMargin = dp(8) })
+            addView(chip("Library") {
+                while (stack.size > 1) stack.removeAt(stack.lastIndex)   // Library always opens at the top folder
+                homeView = 3; browse()
+            }, LinearLayout.LayoutParams(-2, dp(40)))
+        }
+    }
+
+    // the lessons folder, one level at a time. The page appears at once; the listing is read in the background.
+    private fun library(body: LinearLayout) {
         if (stack.size > 1) card(body, R.drawable.ic_cap, stack.last().second, "Go up one folder", "Back") {
             stack.removeAt(stack.lastIndex); browse()
         }
         val folder = stack.toList()
-        val (here, hereTexts) = layout(folder.last().first)
-        for (d in children(folder.last().first).filter { it.dir && plain(it.name) !in reserved } + here) {
-            if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "") { stack.add(d.id to d.name); browse() }
-            else lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, hereTexts)), {            }) { fromPlaylist = false; lesson(d, folder) }
-        }
+        val root = tree ?: return
+        val token = libToken
+        val wait = label("Loading…", 14f, muted).apply { setPadding(0, dp(6), 0, 0) }
+        body.addView(wait)
+        Thread {
+            val (here, hereTexts) = try { layout(folder.last().first, root) } catch (e: Throwable) { emptyList<Doc>() to emptyList<Doc>() }
+            val dirs = try { children(folder.last().first, root).filter { it.dir && plain(it.name) !in reserved } } catch (e: Throwable) { emptyList<Doc>() }
+            val plains = here.associate { it.id to isPlain(pickText(it, hereTexts)) }
+            runOnUiThread {
+                if (token != libToken || isFinishing) return@runOnUiThread
+                body.removeView(wait)
+                for (d in dirs + here) {
+                    if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "") { stack.add(d.id to d.name); browse() }
+                    else lessonCard(body, path(folder, d.name), d.name, plains[d.id] == true, {            }) { fromPlaylist = false; openLesson(d, folder) }
+                }
+            }
+        }.start()
+    }
+
+    // ---- opening a lesson: the screen answers at once, the slow parts run in the background
+    private class Pre(val audioId: String, val folderId: String, val layout: Pair<List<Doc>, List<Doc>>?,
+                      val textName: String?, val raw: String?, val player: MediaPlayer?)
+    private var pre: Pre? = null
+    private var opening = false
+    private var openToken = 0
+
+    private fun newPlayer(audio: Doc, root: Uri, seekMs: Int) = MediaPlayer().apply {
+        setAudioAttributes(Playback.attributes)
+        setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)   // keeps the CPU awake while it plays
+        setDataSource(this@MainActivity, uri(audio, root))
+        prepare()
+        if (seekMs > 0) seekTo(seekMs)
+    }
+
+    // folder listing, text file and audio are loaded at the same time, off the main thread
+    private fun prefetch(audio: Doc, folder: List<Pair<String, String>>, root: Uri): Pre {
+        val folderId = folder.last().first
+        var player: MediaPlayer? = null
+        val audioJob = Thread {
+            try { player = newPlayer(audio, root, prefs.obj("pos").optJSONObject(path(folder, audio.name))?.optInt("ms") ?: 0) } catch (e: Throwable) { player = null }
+        }.apply { start() }
+        var lay: Pair<List<Doc>, List<Doc>>? = null
+        var textName: String? = null
+        var raw: String? = null
+        try {
+            lay = layout(folderId, root)
+            val text = pickText(audio, lay.second)
+            if (text != null) {
+                textName = text.name
+                raw = contentResolver.openInputStream(uri(text, root))!!.bufferedReader().use { it.readText() }
+            }
+        } catch (e: Throwable) { raw = null }
+        audioJob.join()
+        return Pre(audio.id, folderId, lay, textName, raw, player)
+    }
+
+    private fun showOpening(name: String) {
+        val root = column().apply { gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0) }
+        root.addView(ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(green) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+        root.addView(label(name, 16f, ink).apply { gravity = Gravity.CENTER; setPadding(0, dp(18), 0, 0) })
+        paint(root)
+        setContentView(root)
+    }
+
+    private fun openLesson(audio: Doc, folder: List<Pair<String, String>>) {
+        if (opening) return                                      // a second tap while one is opening does nothing
+        val root = tree ?: return
+        opening = true
+        val token = ++openToken
+        showOpening(audio.name.dropLast(4))
+        Thread {
+            val ready = prefetch(audio, folder, root)
+            runOnUiThread {
+                if (token != openToken || isFinishing || isDestroyed) { ready.player?.release(); return@runOnUiThread }
+                opening = false
+                tree = root
+                pre = ready
+                lesson(audio, folder)
+                pre = null
+            }
+        }.start()
     }
 
     private fun path(folder: List<Pair<String, String>>, name: String) = (folder.drop(1).map { it.second } + name).joinToString("/")
@@ -802,8 +1062,9 @@ class MainActivity : Activity() {
         val f = e.getJSONArray("folder")
         fromPlaylist = queued
         tree = e.optString("tree").let { if (it.isEmpty() || it == "null") mainTree else Uri.parse(it) }
-        lesson(Doc(e.getString("id"), e.getString("name"), false),
-            (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) }, adopt)
+        val doc = Doc(e.getString("id"), e.getString("name"), false)
+        val where = (0 until f.length()).map { f.getJSONArray(it).getString(0) to f.getJSONArray(it).getString(1) }
+        if (adopt) lesson(doc, where, adopt) else openLesson(doc, where)
     }
 
     private fun folders() = JSONArray(prefs.getString("folders", "[]")).let { a -> (0 until a.length()).map { a.getString(it) } }
@@ -914,7 +1175,7 @@ class MainActivity : Activity() {
         else card(body, R.drawable.ic_play, "Play all", "This playlist · in order or random · repeat", "") { playDialog(playlists(), listSaved to id) }
         val folder = listOf(rootId to "Playlists", id to name)
         for (d in episodes) lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, episodeTexts)), {}) {
-            tree = root; fromPlaylist = true; lesson(d, folder)
+            tree = root; fromPlaylist = true; openLesson(d, folder)
         }
         tree = mainTree
     }
@@ -1264,7 +1525,7 @@ class MainActivity : Activity() {
         setContentView(root)
     }
 
-    private fun uri(d: Doc) = DC.buildDocumentUriUsingTree(tree!!, d.id)
+    private fun uri(d: Doc, root: Uri = tree!!) = DC.buildDocumentUriUsingTree(root, d.id)
 
     // the text file that goes with a lesson's audio (srt/vtt first, then txt, then json)
     private fun pickText(audio: Doc, texts: List<Doc>): Doc? {
@@ -1282,24 +1543,21 @@ class MainActivity : Activity() {
             close(false)                                        // keep the playback service alive between lessons
             if (!viaQueue) Playback.queue = null
         }
-        val (episodes, texts) = layout(folder.last().first)
+        val ready = pre?.takeIf { it.audioId == audio.id && it.folderId == folder.last().first }
+        pre = null
+        val (episodes, texts) = ready?.layout ?: layout(folder.last().first)
         val stem = audio.name.dropLast(4)
         val text = pickText(audio, texts)
         plainText = isPlain(text)
         if (text == null) toast("No text file found for “$stem” (checked ${texts.size} files)")
         try {
             lines = text?.let { d ->
-                val raw = contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }
+                val raw = ready?.raw?.takeIf { ready?.textName == d.name } ?: contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }
                 if (d.name.endsWith(".json", true)) parseJson(raw).also { if (it.isEmpty()) toast("No text found in “${d.name}”") } else parse(raw)
             } ?: emptyList()
             key = path(folder, audio.name)
-            val p = if (adopt) Playback.player!! else MediaPlayer().apply {
-                setAudioAttributes(Playback.attributes)
-                setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)   // keeps the CPU awake while it plays
-                setDataSource(this@MainActivity, uri(audio))
-                prepare()
-                if (!viaQueue) seekTo(prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
-            }
+            val p = if (adopt) Playback.player!! else (ready?.player?.takeIf { !viaQueue })
+                ?: newPlayer(audio, tree!!, if (viaQueue) 0 else prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
             p.setOnCompletionListener {
                 showPlay(false)
                 if (Playback.queue != null) { queueEnded(); return@setOnCompletionListener }
@@ -1584,7 +1842,7 @@ class MainActivity : Activity() {
                 alpha = if (karaoke && !on) 0.35f else 1f
                 // blank space: left half goes to the previous line, right half to the next
                 setOnTouchListener { _, e -> x = e.x; y = e.y; false }
-                setOnClickListener { if (!onWord(this, x, y)) { if (selLine >= 0) clearSelection() else blank(n, x / width) } }
+                setOnClickListener { if (!onWord(this, x, y)) { if (selLine >= 0) closeTip() else blank(n, x / width) } }
                 setOnLongClickListener { if (l.start >= 0) seek(l.start); true }
             }
         }
@@ -1625,7 +1883,7 @@ class MainActivity : Activity() {
         RTheme("dusk", "Dusk", 0xFF2A2E33.toInt(), 0xFFD6D6CF.toInt(), 0xFF8F9599.toInt(), 0x2934D399, 0xFF34D399.toInt(), 0xFF353A40.toInt(), 0xFF434A51.toInt(), 0xFFD51F),
         RTheme("night", "Night", 0xFF111416.toInt(), 0xFFD9DEE0.toInt(), 0xFF7F8A91.toInt(), 0x2B34D399, 0xFF34D399.toInt(), 0xFF171B1D.toInt(), 0xFF2A3033.toInt(), 0xFFD51F)
     )
-    private fun rTheme() = rThemes.firstOrNull { it.key == prefs.getString("rTheme", "paper") } ?: rThemes[0]
+    private fun rTheme() = rThemes.firstOrNull { it.key == prefs.getString("rTheme", "sepia") } ?: rThemes[1]
     private fun rDark(t: RTheme) = t.key == "dusk" || t.key == "night"
     private fun sp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v.toFloat(), resources.displayMetrics)
 
@@ -1654,6 +1912,8 @@ class MainActivity : Activity() {
     private var rSettings: View? = null
     private var rLookup: View? = null
     private var rLookupBox: LinearLayout? = null
+    private var rTipCard: LinearLayout? = null                  // the compact lookup, a card by the tapped word
+    private var rStage: View? = null
     private var rChrome = listOf<View>()
     private var rPlayer: View? = null
     private var rBare = false
@@ -1664,7 +1924,7 @@ class MainActivity : Activity() {
     private val rApplyTask = Runnable { rApply() }
 
     private fun readerDetach() {
-        reader = null; rScrim = null; rSettings = null; rLookup = null; rLookupBox = null
+        reader = null; rScrim = null; rSettings = null; rLookup = null; rLookupBox = null; rTipCard = null; rStage = null
         rChrome = emptyList(); rPlayer = null; rHintView = null; rPg = null; rPc = null
         handler.removeCallbacks(rApplyTask)
     }
@@ -1814,6 +2074,7 @@ class MainActivity : Activity() {
         val scrim = rScrim ?: return
         sheet ?: return
         listOf(rSettings, rLookup).filter { it !== sheet }.forEach { hideSheet(it) }
+        rTipCard?.visibility = View.GONE
         scrim.isClickable = modal
         scrim.animate().cancel()
         if (scrim.visibility != View.VISIBLE) { scrim.visibility = View.VISIBLE; scrim.alpha = 0f }
@@ -1843,8 +2104,46 @@ class MainActivity : Activity() {
         sc.animate().alpha(0f).setDuration(200).withEndAction { sc.visibility = View.GONE }.start()
     }
 
-    private fun rHideAll() { hideSheet(rSettings); hideSheet(rLookup); rScrimOff() }
-    private fun rCloseLookup() { hideSheet(rLookup); if (rSettings?.visibility != View.VISIBLE) rScrimOff() }
+    private fun rHideAll() { hideSheet(rSettings); hideSheet(rLookup); rTipCard?.visibility = View.GONE; rScrimOff() }
+    private fun rCloseLookup() { hideSheet(rLookup); rTipCard?.visibility = View.GONE; if (rSettings?.visibility != View.VISIBLE) rScrimOff() }
+
+    // the compact card goes below the selected word, or above it when there is no room
+    private fun rPlaceTip() {
+        val card = rTipCard ?: return
+        val rv = reader ?: return
+        val stage = rStage ?: return
+        val root = card.parent as? View ?: return
+        val span = rv.selectionSpan() ?: return
+        val r0 = IntArray(2).also { root.getLocationInWindow(it) }
+        val v0 = IntArray(2).also { rv.getLocationInWindow(it) }
+        val s0 = IntArray(2).also { stage.getLocationInWindow(it) }
+        val top = v0[1] - r0[1] + span[0]
+        val bottom = v0[1] - r0[1] + span[1]
+        val stageTop = s0[1] - r0[1]
+        val stageBottom = stageTop + stage.height
+        card.measure(View.MeasureSpec.makeMeasureSpec(root.width - dp(20), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val h = card.measuredHeight
+        var y = bottom + dp(6)
+        if (y + h > stageBottom) {
+            y = top - h - dp(6)
+            if (y < stageTop) y = (stageBottom - h).coerceAtLeast(stageTop)
+        }
+        card.translationY = y.toFloat()
+    }
+
+    private fun readerCompact(shown: String, meaning: String, level: Int?, save: (Int) -> Unit) {
+        val t = rTheme()
+        val card = rTipCard ?: return
+        rCloseLookup()                                          // the full sheet and its dimming go away
+        readerSync()                                            // the selection is what the card is placed by
+        card.removeAllViews()
+        card.background = GradientDrawable().apply { setColor(t.sheet); setStroke(dp(1), t.edge); cornerRadius = dp(14).toFloat() }
+        card.setPadding(dp(14), dp(8), dp(14), dp(4))
+        compactTip(card, shown, meaning, level, t.ink, t.mut, { if (it >= 5) t.edge else solid(it, t.sheet) }, save,
+            { tipFull = true; tipRedo?.invoke() }, { closeTip() }, rFace(true))
+        rPlaceTip()
+        card.visibility = View.VISIBLE
+    }
 
     private fun rSheet(t: RTheme, content: LinearLayout): View {
         content.setPadding(dp(18), dp(14), dp(18), dp(18))
@@ -1936,7 +2235,7 @@ class MainActivity : Activity() {
         box.addView(rRow(t, "Size", rSlider(t, 16, 32, prefs.getInt("rSize", 21)) { prefs.edit().putInt("rSize", it).apply(); soon() }))
         box.addView(rRow(t, "Spacing", rSlider(t, 25, 40, Math.round(prefs.getFloat("rLh", 1.55f) * 20f)) { prefs.edit().putFloat("rLh", it / 20f).apply(); soon() }))
         box.addView(rRow(t, "Margins", rSlider(t, 6, 22, prefs.getInt("rMargin", 26) / 2) { prefs.edit().putInt("rMargin", it * 2).apply(); soon() }))
-        box.addView(rRow(t, "Layout", rSeg(t, listOf("Paged", "Scroll"), { if (prefs.getBoolean("rPaged", true)) 0 else 1 }) { prefs.edit().putBoolean("rPaged", it == 0).apply(); rApply() }))
+        box.addView(rRow(t, "Layout", rSeg(t, listOf("Paged", "Scroll"), { if (prefs.getBoolean("rPaged", false)) 0 else 1 }) { prefs.edit().putBoolean("rPaged", it == 0).apply(); rApply() }))
         box.addView(rRow(t, "Justify", rToggle(t, prefs.getBoolean("rJustify", true)) { prefs.edit().putBoolean("rJustify", it).apply(); rApply() }, false))
         box.addView(rRow(t, "Follow audio", rToggle(t, prefs.getBoolean("rFollow", true)) { prefs.edit().putBoolean("rFollow", it).apply() }, false))
         return box
@@ -1947,7 +2246,7 @@ class MainActivity : Activity() {
         val r = reader ?: return
         val m = dp(prefs.getInt("rMargin", 26))
         r.style(rFace(false), rFace(true), sp(prefs.getInt("rSize", 21)), prefs.getFloat("rLh", 1.55f), m.toFloat(),
-            prefs.getBoolean("rJustify", true), prefs.getBoolean("rPaged", true), t.ink, t.mut, t.hl)
+            prefs.getBoolean("rJustify", true), prefs.getBoolean("rPaged", false), t.ink, t.mut, t.hl)
         rPg?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.leftMargin = m; v.layoutParams = it } }
         rPc?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.rightMargin = m; v.layoutParams = it } }
     }
@@ -1955,9 +2254,14 @@ class MainActivity : Activity() {
     // the word lookup: the same levels as the other themes, as a sheet from the bottom
     private fun readerLookup(shown: String, meaning: String, level: Int?, phrase: Term?, save: (Int) -> Unit, onPhrase: () -> Unit) {
         val t = rTheme()
+        if (!tipFull) { readerCompact(shown, meaning, level, save); return }
         val box = rLookupBox ?: return
         box.removeAllViews()
-        box.addView(label(shown, 26f, t.ink).apply { typeface = rFace(true) })
+        box.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(label(shown, 26f, t.ink).apply { typeface = rFace(true) }, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(label("Compact ⌃", 13f, t.mut).apply { setPadding(dp(10), dp(6), 0, dp(6)); setOnClickListener { tipFull = false; tipRedo?.invoke() } })
+        })
         val mv = label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 17f, t.ink).apply { setPadding(0, dp(2), 0, dp(14)) }
         mv.measure(View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels - dp(36), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
         val tall = (resources.displayMetrics.heightPixels * 0.34f).toInt()
@@ -1981,7 +2285,7 @@ class MainActivity : Activity() {
         }
         box.addView(LinearLayout(this).apply {
             addView(rbtn(if (level == 0) "Ignored ✓" else "Ignore") { save(0) }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5) })
-            addView(rbtn("Close") { clearSelection() }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5) })
+            addView(rbtn("Close") { closeTip() }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5) })
         }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         if (phrase != null) box.addView(label("Phrase: ${phrase.parts.joinToString(" ")} ›", 14f, 0xFF4DA6E8.toInt()).apply {
             setPadding(0, dp(12), 0, 0); setOnClickListener { onPhrase() }
@@ -2033,10 +2337,11 @@ class MainActivity : Activity() {
         val sv = ScrollView(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
         sv.addView(rv, FrameLayout.LayoutParams(-1, -2))
         rv.scroller = sv
-        sv.setOnScrollChangeListener { _, _, _, _, _ -> rv.scrolled() }
+        sv.setOnScrollChangeListener { _, _, _, _, _ -> rv.scrolled(); if (rTipCard?.visibility == View.VISIBLE) rPlaceTip() }
         val hint = label("", 12f, Color.WHITE).apply { background = round(0xB3000000.toInt(), 20); setPadding(dp(12), dp(6), dp(12), dp(6)); alpha = 0f }
         rHintView = hint
         val stage = FrameLayout(this)
+        rStage = stage
         stage.addView(sv, FrameLayout.LayoutParams(-1, -1))
         stage.addView(hint, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL))
         stage.addOnLayoutChangeListener { _, l, tp, r, b, _, _, _, _ ->
@@ -2071,18 +2376,21 @@ class MainActivity : Activity() {
 
         // sheets
         val scrim = View(this).apply { setBackgroundColor(0x66000000); alpha = 0f; visibility = View.GONE
-            setOnClickListener { rHideAll(); if (selLine >= 0) clearSelection() } }
+            setOnClickListener { rHideAll(); if (selLine >= 0) closeTip() } }
         val settingsSheet = rSheet(t, rSettingsBox(t))
         val lookupBox = column()
         val lookupSheet = rSheet(t, lookupBox)
         rLookupBox = lookupBox
+        val tipCard = column().apply { visibility = View.GONE; isClickable = true; elevation = dp(8).toFloat() }
+        root.addView(tipCard, FrameLayout.LayoutParams(-1, -2).apply { leftMargin = dp(10); rightMargin = dp(10) })
+        rTipCard = tipCard
         root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
         root.addView(settingsSheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         root.addView(lookupSheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         rScrim = scrim; rSettings = settingsSheet; rLookup = lookupSheet
 
         rv.onWordTap = { off -> readerWord(off) }
-        rv.onBlank = { if (selLine >= 0) { clearSelection(); true } else if (rSettings?.visibility == View.VISIBLE) { rHideAll(); true } else false }
+        rv.onBlank = { if (selLine >= 0) { closeTip(); true } else if (rSettings?.visibility == View.VISIBLE) { rHideAll(); true } else false }
         rv.onCenter = { rToggleChrome() }
         rv.onHold = { off -> readerHold(off) }
 
@@ -2095,7 +2403,7 @@ class MainActivity : Activity() {
         readerSync()
         readerCurrent(current, anchor < 0)
         if (settingsOpen) { settingsSheet.visibility = View.VISIBLE; scrim.visibility = View.VISIBLE; scrim.alpha = 1f; scrim.isClickable = true }
-        if (!prefs.getBoolean("rHint", false)) {
+        if (prefs.getBoolean("rPaged", false) && !prefs.getBoolean("rHint", false)) {   // the page-turn hint only makes sense in Paged layout
             prefs.edit().putBoolean("rHint", true).apply()
             handler.postDelayed({ rHint("Tap the right edge to turn the page") }, 600)
         }
@@ -2226,7 +2534,7 @@ class MainActivity : Activity() {
         body.addView(segmented(fonts.map { it.first }, { fontIndex() }, fonts.map { it.second }) { prefs.edit().putInt("font", it).apply(); refresh() })
 
         // Midnight line spacing: fine control, 1.00x to 2.40x
-        body.addView(section("Midnight line spacing", "Also used by JSON and TXT lessons"))
+        body.addView(section("Midnight line spacing"))
         body.addView(LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
             addView(label("Tight", 12f, muted))

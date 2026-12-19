@@ -18,6 +18,8 @@ import android.text.method.LinkMovementMethod
 import android.text.style.BackgroundColorSpan
 import android.text.style.ClickableSpan
 import android.view.*
+import android.view.animation.DecelerateInterpolator
+import android.util.TypedValue
 import android.widget.*
 import org.json.JSONObject
 
@@ -44,11 +46,11 @@ class MainActivity : Activity() {
     private val blue = Color.parseColor("#6EC1FF")              // new words
     // yellow fades as a word is learned: level 1 strongest, level 4 faintest, 5 and ignored have none
     private fun fade(n: Int) = (yellow and 0xFFFFFF) or (listOf(0x99, 0x77, 0x55, 0x33)[n - 1] shl 24)
-    private fun solid(n: Int): Int {
+    private fun solid(n: Int, base: Int = surface): Int {
         if (n >= 5) return Color.rgb(60, 66, 70)
         val a = listOf(0x99, 0x77, 0x55, 0x33)[n - 1] / 255f
         fun mix(from: Int, to: Int) = (from + (to - from) * a).toInt()
-        return Color.rgb(mix(Color.red(surface), Color.red(yellow)), mix(Color.green(surface), Color.green(yellow)), mix(Color.blue(surface), Color.blue(yellow)))
+        return Color.rgb(mix(Color.red(base), Color.red(yellow)), mix(Color.green(base), Color.green(yellow)), mix(Color.blue(base), Color.blue(yellow)))
     }
     private fun levelText(o: JSONObject) = if (o.optInt("level", 1) == 0) "Ignored" else "Level ${o.optInt("level", 1)}"
     private val ptDb by lazy {
@@ -94,36 +96,75 @@ class MainActivity : Activity() {
     override fun onCreate(state: Bundle?) {
         setTheme(R.style.Lore)
         super.onCreate(state)
+        if (!Playback.crashHooked) {                            // remember a crash, so the next launch can show what it was
+            Playback.crashHooked = true
+            val store = applicationContext.getSharedPreferences("lore", MODE_PRIVATE)
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                try { store.edit().putString("crash", android.util.Log.getStackTraceString(error)).commit() } catch (x: Throwable) {}
+                previous?.uncaughtException(thread, error)
+            }
+        }
         tab = state?.getInt("tab") ?: 0
+        val crash = prefs.getString("crash", null)               // the last run crashed: show what happened before anything else
+        if (crash != null) { showCrash(crash); return }
         saved = merged()
         if (Playback.player != null && pickUp()) return
-        // opening screen on a fresh start only: not when the screen is rebuilt (theme change) or audio is already playing
-        if (state == null) {
-            splash()
-            handler.postDelayed({ if (!isFinishing && !isDestroyed && !splashDone) start() }, 2500)
-        } else start()
+        launchHome()                                            // starts exactly as before the opening screen existed
+        if (state == null) splashCover()                        // cold start only: a cover on top, which then goes away by itself
     }
 
-    private var splashDone = false
-    private fun start() {
-        splashDone = true
-        prefs.getString("tree", null)?.let { open(Uri.parse(it)) } ?: browse()
+    private fun launchHome() {
+        try { prefs.getString("tree", null)?.let { open(Uri.parse(it)) } ?: browse() }
+        catch (e: Throwable) { showCrash(android.util.Log.getStackTraceString(e)) }
     }
 
-    // opening screen: the LORE logo on black, COMPANION at the bottom
-    private fun splash() {
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
-        root.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo); scaleType = ImageView.ScaleType.FIT_CENTER },
-            FrameLayout.LayoutParams(dp(270), dp(97), Gravity.CENTER))
-        root.addView(label("COMPANION", 13f, muted).apply {
-            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-            letterSpacing = 0.42f
-            setPadding((0.42f * textSize).toInt(), 0, 0, 0)      // balances the space after the last letter
-        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(56) })
+    // opening screen: the LORE logo on black, COMPANION at the bottom. It only lies over the real screen for 2.5 s.
+    private fun splashCover() {
+        try {
+            val decor = window.decorView as ViewGroup
+            val bars = window.statusBarColor to window.navigationBarColor
+            val cover = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isClickable = true }
+            cover.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo); scaleType = ImageView.ScaleType.FIT_CENTER },
+                FrameLayout.LayoutParams(dp(270), dp(97), Gravity.CENTER))
+            cover.addView(label("COMPANION", 13f, muted).apply {
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                letterSpacing = 0.42f
+                setPadding((0.42f * textSize).toInt(), 0, 0, 0)  // balances the space after the last letter
+            }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(56) })
+            window.statusBarColor = Color.BLACK
+            window.navigationBarColor = Color.BLACK
+            decor.addView(cover, ViewGroup.LayoutParams(-1, -1))
+            handler.postDelayed({
+                try { decor.removeView(cover); window.statusBarColor = bars.first; window.navigationBarColor = bars.second } catch (e: Exception) {}
+            }, 2500)
+        } catch (e: Exception) {}
+    }
+
+    // what went wrong the last time, with a way to copy it and a way to carry on
+    private fun showCrash(text: String) {
+        val box = column().apply { setBackgroundColor(Color.BLACK); setPadding(dp(18), dp(40), dp(18), dp(18)) }
+        box.addView(label("LORE closed unexpectedly", 20f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
+        box.addView(label("Copy this text and send it, so it can be fixed.", 13f, muted).apply { setPadding(0, dp(6), 0, dp(12)) })
+        val details = label(text.take(6000), 11f, muted).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
+        box.addView(ScrollView(this).apply { addView(details) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        fun button(name: String, go: () -> Unit) = label(name, 14f, ink).apply {
+            typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = round(soft, 12)
+            setPadding(0, dp(13), 0, dp(13)); setOnClickListener { go() }
+        }
+        box.addView(LinearLayout(this).apply {
+            addView(button("Copy") {
+                (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
+                    .setPrimaryClip(android.content.ClipData.newPlainText("LORE crash", text))
+                toast("Copied")
+            }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
+            addView(button("Continue") { prefs.edit().remove("crash").apply(); recreate() }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
         window.statusBarColor = Color.BLACK
         window.navigationBarColor = Color.BLACK
-        setContentView(root)
+        setContentView(box)
     }
+
     override fun onSaveInstanceState(out: Bundle) { out.putInt("tab", tab); super.onSaveInstanceState(out) }
     override fun onStart() {
         super.onStart()
@@ -139,7 +180,7 @@ class MainActivity : Activity() {
     }
 
     private fun detach() {
-        tip?.dismiss(); tip = null
+        tip?.dismiss(); tip = null; readerDetach()
         savePosition(); handler.removeCallbacks(tick)
         Playback.stepLine = null
         player?.setOnCompletionListener { Playback.release() }
@@ -157,7 +198,8 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (reviewing) leaveReview()
+        if (reader != null && rSettings?.visibility == View.VISIBLE) rHideAll()
+        else if (reviewing) leaveReview()
         else if (selLine >= 0) clearSelection()
         else if (player != null) { close(); browse() }
         else if (tab == 1 && openList != null) { openList = null; browse() }
@@ -190,10 +232,10 @@ class MainActivity : Activity() {
         return out.sortedBy { d -> Regex("\\d+").replace(d.name.lowercase()) { it.value.padStart(8, '0') } }
     }
 
-    private val themes = arrayOf("Midnight", "Signature", "Focus")
+    private val themes = arrayOf("Midnight", "Signature", "Focus", "Reader")
     private val chosenTheme get() = prefs.getInt("theme", 1)     // the one picked in Settings
     private var plainText = false                               // this lesson's text is JSON/TXT: no timing, so Midnight only
-    private val theme get() = if (plainText) 0 else chosenTheme
+    private val theme get() = if (plainText && chosenTheme != 3) 0 else chosenTheme   // Reader also shows JSON/TXT lessons: it needs no timing
     private val karaoke get() = theme == 1
     private val green = Color.parseColor("#34D399")
     private val page = Color.parseColor("#111416")
@@ -214,6 +256,7 @@ class MainActivity : Activity() {
         root.setBackgroundColor(page)
         window.statusBarColor = page
         window.navigationBarColor = page
+        lightBars(false)
     }
 
     // ---- daily goal: minutes of listening per day
@@ -280,7 +323,7 @@ class MainActivity : Activity() {
     }
 
     private fun themeDialog() {
-        val order = listOf(1, 0, 2)                              // Signature first
+        val order = listOf(1, 0, 2, 3)                           // Signature first
         AlertDialog.Builder(this).setTitle("Theme").setSingleChoiceItems(order.map { themes[it] + if (it == 1) " (default)" else "" }.toTypedArray(), order.indexOf(chosenTheme)) { d, i ->
             prefs.edit().putInt("theme", order[i]).apply()
             d.dismiss()
@@ -552,10 +595,11 @@ class MainActivity : Activity() {
 
     private fun clearSelection() {
         tip?.dismiss(); tip = null
-        if (selLine >= 0) { selLine = -1; transcript.notifyDataSetChanged() }
+        if (reader != null) rCloseLookup()
+        if (selLine >= 0) { selLine = -1; refresh() }
     }
 
-    private fun select(view: TextView, line: Int, k: Int, spanEnd: Int) {
+    private fun select(view: TextView?, line: Int, k: Int, spanEnd: Int) {
         if (player?.isPlaying == true) toggle()
         val found = matches(lines[line].text)
         if (line != selLine) {
@@ -571,19 +615,19 @@ class MainActivity : Activity() {
         val t = wordRegex.findAll(text).toList()
         val shown = text.substring(t[selFrom].range.first, t[selTo].range.last + 1)
         showTip(view, spanEnd, shown, found.firstOrNull { it.second.first() == selFrom && it.second.last() == selTo }?.first)
-        transcript.notifyDataSetChanged()
+        refresh()
     }
 
-    private fun selectPhrase(view: TextView, offset: Int) {
+    private fun selectPhrase(view: TextView?, offset: Int) {
         val (term, at) = matches(lines[selLine].text).firstOrNull { selFrom in it.second } ?: return
         selFrom = at.first(); selTo = at.last(); anchor = selFrom
         val text = lines[selLine].text
         val t = wordRegex.findAll(text).toList()
         showTip(view, offset, text.substring(t[selFrom].range.first, t[selTo].range.last + 1), term)
-        transcript.notifyDataSetChanged()
+        refresh()
     }
 
-    private fun showTip(view: TextView, offset: Int, shown: String, term: Term?) {
+    private fun showTip(view: TextView?, offset: Int, shown: String, term: Term?) {
         tip?.dismiss()
         val phrase = norm(shown).replace(Regex("\\s+"), " ")
         val key = when {
@@ -611,6 +655,11 @@ class MainActivity : Activity() {
             saved = merged()
             clearSelection()
             toast(if (n == 0) "Ignored “$key”" else "Saved “$key” at level $n")
+        }
+        if (view == null) {                                     // Reader theme: the same lookup, as a sheet from the bottom
+            val here = if (selFrom == selTo) matches(lines[selLine].text).firstOrNull { selFrom in it.second }?.first else null
+            readerLookup(shown, meaning, old?.optInt("level", 1), here, { n -> save(n) }, { selectPhrase(null, offset) })
+            return
         }
         // round level buttons with a little space between them
         box.addView(LinearLayout(this).apply {
@@ -683,8 +732,8 @@ class MainActivity : Activity() {
                     if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "") { folderDialog() }
                 card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "") { goalDialog() }
-                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + " · JSON and TXT lessons always use Midnight", "") { themeDialog() }
-                body.addView(label("v29", 12f, muted))
+                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + (if (chosenTheme == 3) " · text settings are under Aa in the lesson" else " · JSON and TXT lessons always use Midnight"), "") { themeDialog() }
+                body.addView(label("v32", 12f, muted))
             }
         }
         val root = column()
@@ -969,7 +1018,7 @@ class MainActivity : Activity() {
             Playback.round++
             Playback.subtitle = baseSubtitle + queueSuffix()
             clearSelection(); current = -1
-            if (shown) { transcript.notifyDataSetChanged(); list?.setSelection(0) }
+            if (shown) { refresh(); list?.setSelection(0); reader?.toStart() }
             try { player?.seekTo(0) } catch (e: IllegalStateException) { return }
             Playback.play(this)
             showPlay(Playback.playing)
@@ -1269,6 +1318,7 @@ class MainActivity : Activity() {
         put("last", "item", entry(audio, folder))
         remember(audio, folder)
         current = -1
+        if (theme == 3) { readerText(stem, baseSubtitle); readerScreen(stem); handler.post(tick); return true }
         val root = column()
         root.addView(row(TextView(this).apply { this.text = stem; textSize = 16f; setTextColor(ink); setPadding(32, 24, 32, 8) }))
         queueLabel = null
@@ -1299,10 +1349,10 @@ class MainActivity : Activity() {
     }
 
     // one control style for every theme: icons with an underline bar
-    private fun cell(content: View, on: Boolean, action: (View, View) -> Unit): LinearLayout {
-        val bar = View(this).apply { setBackgroundColor(if (on) green else Color.TRANSPARENT) }
+    private fun cell(content: View, on: Boolean, accent: Int = green, height: Int = 52, action: (View, View) -> Unit): LinearLayout {
+        val bar = View(this).apply { setBackgroundColor(if (on) accent else Color.TRANSPARENT) }
         return column().apply {
-            addView(content, LinearLayout.LayoutParams(-1, dp(52)))
+            addView(content, LinearLayout.LayoutParams(-1, dp(height)))
             addView(bar, LinearLayout.LayoutParams(-1, dp(3)))
             setOnClickListener { action(content, bar) }
         }
@@ -1316,27 +1366,28 @@ class MainActivity : Activity() {
     }
 
     // speed, -10, play (centered), +10, repeat the current line
-    private fun controls(): LinearLayout {
-        val play = glyph(R.drawable.ic_play, 34, green)
+    private fun controls(accent: Int = green, dim: Int = muted, reader: Boolean = false): LinearLayout {
+        val h = if (reader) 50 else 52
+        val play = glyph(R.drawable.ic_play, 34, accent)
         playIcon = play.tag as ImageView
-        val speedText = label("${speed}x", 14f, muted).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+        val speedText = label("${speed}x", if (reader) 13f else 14f, dim).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
         val noRepeat = plainText                                 // JSON/TXT have no line timing, so there is nothing to repeat
-        val again = glyph(R.drawable.ic_repeat, 24, if (repeat && !noRepeat) green else muted)
+        val again = glyph(R.drawable.ic_repeat, 24, if (repeat && !noRepeat) accent else dim)
         return row(
-            cell(speedText, false) { _, _ ->
+            cell(speedText, false, accent, h) { _, _ ->
                 speed = when (speed) { 1f -> 1.25f; 1.25f -> 0.75f; else -> 1f }
                 speedText.text = "${speed}x"
                 if (player!!.isPlaying) applySpeed()
             },
-            cell(glyph(R.drawable.ic_back10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition - 10000) },
-            cell(play, true) { _, _ -> toggle() },
-            cell(glyph(R.drawable.ic_fwd10, 26, muted, "10"), false) { _, _ -> seek(player!!.currentPosition + 10000) },
-            cell(again, repeat && !noRepeat) { _, bar ->
+            cell(glyph(R.drawable.ic_back10, 26, dim, "10"), false, accent, h) { _, _ -> seek(player!!.currentPosition - 10000) },
+            cell(play, !reader, accent, h) { _, _ -> toggle() },
+            cell(glyph(R.drawable.ic_fwd10, 26, dim, "10"), false, accent, h) { _, _ -> seek(player!!.currentPosition + 10000) },
+            cell(again, repeat && !noRepeat, accent, h) { _, bar ->
                 repeat = !repeat
-                (again.tag as ImageView).setColorFilter(if (repeat) green else muted)
-                bar.setBackgroundColor(if (repeat) green else Color.TRANSPARENT)
+                (again.tag as ImageView).setColorFilter(if (repeat) accent else dim)
+                bar.setBackgroundColor(if (repeat) accent else Color.TRANSPARENT)
             }.apply { if (noRepeat) { alpha = 0.3f; isEnabled = false; setOnClickListener(null); isClickable = false } }
-        ).apply { setPadding(dp(8), 0, dp(8), dp(8)) }
+        ).apply { if (!reader) setPadding(dp(8), 0, dp(8), dp(8)) }
     }
 
     // tap on empty space in a line: left third = previous line, right third = next, middle = play this line again
@@ -1389,8 +1440,11 @@ class MainActivity : Activity() {
         if (i != current) {
             current = i
             if (shown) {
-                transcript.notifyDataSetChanged()
-                if (i >= 0 && !focused()) list?.smoothScrollToPositionFromTop(i, if (karaoke) list!!.height / 3 else 200)
+                if (reader != null) readerCurrent(i)
+                else {
+                    transcript.notifyDataSetChanged()
+                    if (i >= 0 && !focused()) list?.smoothScrollToPositionFromTop(i, if (karaoke) list!!.height / 3 else 200)
+                }
             }
         }
     }
@@ -1466,7 +1520,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun refresh() { transcript.notifyDataSetChanged() }
+    private fun refresh() { transcript.notifyDataSetChanged(); readerSync() }
 
     private fun step(d: Int): Boolean {
         var i = current + d
@@ -1488,10 +1542,11 @@ class MainActivity : Activity() {
         return (tv.text as Spanned).getSpans(at, at, ClickableSpan::class.java).isNotEmpty()
     }
 
-    private fun addSeekBar(root: LinearLayout) {
+    private fun addSeekBar(root: LinearLayout, accent: Int = green, track: Int? = null) {
         seekBar = SeekBar(this).apply {
             max = player!!.duration; progress = player!!.currentPosition
-            progressTintList = ColorStateList.valueOf(green); thumbTintList = ColorStateList.valueOf(green)
+            progressTintList = ColorStateList.valueOf(accent); thumbTintList = ColorStateList.valueOf(accent)
+            track?.let { progressBackgroundTintList = ColorStateList.valueOf(it) }
             setPadding(dp(16), dp(12), dp(16), dp(12))
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) { if (user) seek(v, false) }
@@ -1560,6 +1615,492 @@ class MainActivity : Activity() {
         return out
     }
 
+    // =====================================================================
+    // Reader theme (the fourth theme): book pages, Paper / Sepia / Dusk / Night colours,
+    // tap zones, an "Aa" sheet for the text, and a sheet for looking words up.
+    // =====================================================================
+    private val rThemes = listOf(
+        RTheme("paper", "Paper", 0xFFFBF8F1.toInt(), 0xFF26231E.toInt(), 0xFF8B8576.toInt(), 0x260F8F63, 0xFF0F8F63.toInt(), 0xFFFFFFFF.toInt(), 0xFFE7E1D3.toInt(), 0xFFC400),
+        RTheme("sepia", "Sepia", 0xFFF1E4C8.toInt(), 0xFF41331F.toInt(), 0xFF8D7A5C.toInt(), 0x332F7D5B, 0xFF2D7A58.toInt(), 0xFFF8EED8.toInt(), 0xFFDCCAA3.toInt(), 0xFFAA00),
+        RTheme("dusk", "Dusk", 0xFF2A2E33.toInt(), 0xFFD6D6CF.toInt(), 0xFF8F9599.toInt(), 0x2934D399, 0xFF34D399.toInt(), 0xFF353A40.toInt(), 0xFF434A51.toInt(), 0xFFD51F),
+        RTheme("night", "Night", 0xFF111416.toInt(), 0xFFD9DEE0.toInt(), 0xFF7F8A91.toInt(), 0x2B34D399, 0xFF34D399.toInt(), 0xFF171B1D.toInt(), 0xFF2A3033.toInt(), 0xFFD51F)
+    )
+    private fun rTheme() = rThemes.firstOrNull { it.key == prefs.getString("rTheme", "paper") } ?: rThemes[0]
+    private fun rDark(t: RTheme) = t.key == "dusk" || t.key == "night"
+    private fun sp(v: Int) = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, v.toFloat(), resources.displayMetrics)
+
+    private val faceCache = HashMap<String, Typeface>()
+    private fun rAsset(name: String, fallback: Typeface, bold: Boolean) = faceCache.getOrPut(name) {
+        try { Typeface.createFromAsset(assets, "fonts/$name.ttf") } catch (e: Exception) { Typeface.create(fallback, if (bold) Typeface.BOLD else Typeface.NORMAL) }
+    }
+    private fun rFace(bold: Boolean): Typeface = when (prefs.getInt("rFont", 0)) {
+        1 -> rAsset(if (bold) "AtkinsonHyperlegible-Bold" else "AtkinsonHyperlegible-Regular", Typeface.SANS_SERIF, bold)
+        2 -> Typeface.create(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
+        else -> rAsset(if (bold) "Literata-Bold" else "Literata-Regular", Typeface.SERIF, bold)
+    }
+
+    private var reader: ReaderView? = null
+    private var rStem = ""
+    private var rText = ""
+    private var rParas = listOf<Para>()
+    private var lStart = IntArray(0)                            // where each transcript line starts in the page text (-1: not shown)
+    private var lEnd = IntArray(0)
+    private var wStart = IntArray(0)                            // every word: where it is, which line, which word of the line
+    private var wEnd = IntArray(0)
+    private var wLine = IntArray(0)
+    private var wK = IntArray(0)
+    private var rMarksFor: JSONObject? = null
+    private var rScrim: View? = null
+    private var rSettings: View? = null
+    private var rLookup: View? = null
+    private var rLookupBox: LinearLayout? = null
+    private var rChrome = listOf<View>()
+    private var rPlayer: View? = null
+    private var rBare = false
+    private var rHintView: TextView? = null
+    private var rFirstReveal = true
+    private var rPg: TextView? = null
+    private var rPc: TextView? = null
+    private val rApplyTask = Runnable { rApply() }
+
+    private fun readerDetach() {
+        reader = null; rScrim = null; rSettings = null; rLookup = null; rLookupBox = null
+        rChrome = emptyList(); rPlayer = null; rHintView = null; rPg = null; rPc = null
+        handler.removeCallbacks(rApplyTask)
+    }
+
+    private fun lightBars(on: Boolean) {
+        if (Build.VERSION.SDK_INT < 23) return
+        var f = window.decorView.systemUiVisibility
+        f = if (on) f or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR else f and View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR.inv()
+        if (Build.VERSION.SDK_INT >= 26) f = if (on) f or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR else f and View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR.inv()
+        window.decorView.systemUiVisibility = f
+    }
+
+    // the transcript as book text: a title, a byline, then paragraphs. Timed lines are joined into a paragraph
+    // until a sentence ends after a pause of 0.8 s or more (or the paragraph gets long); JSON/TXT lines are paragraphs.
+    private fun readerText(title: String, sub: String) {
+        val sb = StringBuilder()
+        val paras = ArrayList<Para>()
+        fun para(kind: Int, s: String) { if (sb.isNotEmpty()) sb.append('\n'); val a = sb.length; sb.append(s); paras.add(Para(a, sb.length, kind)) }
+        para(0, title.replace('\n', ' '))
+        para(1, sub.uppercase().replace('\n', ' '))
+        lStart = IntArray(lines.size) { -1 }
+        lEnd = IntArray(lines.size) { -1 }
+        val ends = Regex("[.!?…][\"”’')\\]]*\\s*$")
+        val groups = ArrayList<List<Int>>()
+        var group = ArrayList<Int>()
+        var len = 0
+        var prev = -1
+        lines.forEachIndexed { i, l ->
+            if (l.text.isBlank()) return@forEachIndexed
+            if (prev >= 0) {
+                val p = lines[prev]
+                val gap = if (p.start >= 0 && l.start >= 0 && p.end != Int.MAX_VALUE) l.start - p.end else 0
+                if (l.start < 0 || (ends.containsMatchIn(p.text) && (gap >= 800 || len > 600))) { groups.add(group); group = ArrayList(); len = 0 }
+            }
+            group.add(i); len += l.text.length; prev = i
+        }
+        if (group.isNotEmpty()) groups.add(group)
+        groups.forEachIndexed { gi, g ->
+            if (sb.isNotEmpty()) sb.append('\n')
+            val a = sb.length
+            g.forEachIndexed { k, idx ->
+                if (k > 0) sb.append(' ')
+                lStart[idx] = sb.length
+                sb.append(lines[idx].text.replace('\n', ' '))
+                lEnd[idx] = sb.length
+            }
+            paras.add(Para(a, sb.length, if (gi == 0) 2 else 3))
+        }
+        rText = sb.toString(); rParas = paras
+        val ws = ArrayList<Int>(); val we = ArrayList<Int>(); val wl = ArrayList<Int>(); val wk = ArrayList<Int>()
+        lines.forEachIndexed { i, l ->
+            if (lStart[i] < 0) return@forEachIndexed
+            var k = 0
+            for (m in wordRegex.findAll(l.text.replace('\n', ' '))) { ws.add(lStart[i] + m.range.first); we.add(lStart[i] + m.range.last + 1); wl.add(i); wk.add(k++) }
+        }
+        wStart = ws.toIntArray(); wEnd = we.toIntArray(); wLine = wl.toIntArray(); wK = wk.toIntArray()
+    }
+
+    // yellow fill = saved (stronger when newer), blue dots = new word, underline = phrase
+    private fun readerMarks(): List<Mark> {
+        val t = rTheme()
+        val dot = 0xFF4DA6E8.toInt()
+        val alpha = intArrayOf(0x99, 0x73, 0x52, 0x33)
+        val out = ArrayList<Mark>()
+        for (i in lines.indices) {
+            if (lStart[i] < 0) continue
+            val text = lines[i].text.replace('\n', ' ')
+            for (m in wordRegex.findAll(text)) {
+                val level = forms(m.value.lowercase().replace('’', '\'')).firstNotNullOfOrNull { saved.optJSONObject(it) }?.optInt("level", 1)
+                val a = lStart[i] + m.range.first
+                val b = lStart[i] + m.range.last + 1
+                if (level == null) out.add(Mark(a, b, 1, dot))
+                else if (level in 1..4) out.add(Mark(a, b, 0, (alpha[level - 1] shl 24) or t.y))
+            }
+            val tk = wordRegex.findAll(text).toList()
+            for ((term, at) in matches(text)) {
+                val level = (saved.optJSONObject(term.parts.joinToString(" ")) ?: saved.optJSONObject(term.lemma))?.optInt("level", 1)
+                val color = if (level == null) dot else if (level in 1..4) (t.y or ((0xFF - (level - 1) * 0x33) shl 24)) else continue
+                var from = 0
+                for (k in at.indices) if (k == at.lastIndex || at[k + 1] != at[k] + 1) {
+                    out.add(Mark(lStart[i] + tk[at[from]].range.first, lStart[i] + tk[at[k]].range.last + 1, 2, color))
+                    from = k + 1
+                }
+            }
+        }
+        return out
+    }
+
+    // marks follow the saved words; the selection follows the taps
+    private fun readerSync() {
+        val r = reader ?: return
+        if (rMarksFor !== saved) { rMarksFor = saved; r.setMarks(readerMarks()) }
+        if (selLine in lines.indices && lStart[selLine] >= 0) {
+            val t = wordRegex.findAll(lines[selLine].text.replace('\n', ' ')).toList()
+            if (selFrom in t.indices && selTo in t.indices) { r.setSelection(lStart[selLine] + t[selFrom].range.first, lStart[selLine] + t[selTo].range.last + 1); return }
+        }
+        r.setSelection(-1, -1)
+    }
+
+    private fun readerCurrent(i: Int, reveal: Boolean = true) {
+        val r = reader ?: return
+        val a = lStart.getOrElse(i) { -1 }
+        if (i < 0 || a < 0) { r.setActive(-1, -1); return }
+        r.setActive(a, lEnd[i])
+        if (reveal && prefs.getBoolean("rFollow", true)) { r.reveal(a, rFirstReveal); rFirstReveal = false }
+    }
+
+    private fun readerWord(off: Int): Boolean {
+        var lo = 0
+        var hi = wStart.size - 1
+        var f = -1
+        while (lo <= hi) { val m = (lo + hi) ushr 1; if (wStart[m] <= off) { f = m; lo = m + 1 } else hi = m - 1 }
+        if (f < 0 || off >= wEnd[f]) return false
+        select(null, wLine[f], wK[f], 0)
+        return true
+    }
+
+    private fun readerHold(off: Int) {
+        var n = -1
+        for (i in lines.indices) { if (lStart[i] < 0) continue; if (lStart[i] <= off) n = i else break }
+        val l = lines.getOrNull(n) ?: return
+        if (l.start >= 0) { seek(l.start); rHint("Jumped to this sentence") }
+    }
+
+    private fun rHint(text: String) {
+        val h = rHintView ?: return
+        h.text = text
+        h.animate().cancel()
+        h.alpha = 1f
+        h.animate().alpha(0f).setStartDelay(1400).setDuration(300).start()
+    }
+
+    private fun rToggleChrome() {
+        rBare = !rBare
+        if (selLine >= 0) clearSelection()
+        rHideAll()
+        rChrome.forEach { v ->
+            v.animate().cancel()
+            if (rBare) v.animate().alpha(0f).translationY(if (v === rPlayer) dp(12).toFloat() else -dp(12).toFloat()).setDuration(200)
+                .withEndAction { v.visibility = View.INVISIBLE }.start()
+            else { v.visibility = View.VISIBLE; v.animate().alpha(1f).translationY(0f).setDuration(200).start() }
+        }
+    }
+
+    // ---- sheets
+    private fun rShow(sheet: View?, modal: Boolean) {
+        val scrim = rScrim ?: return
+        sheet ?: return
+        listOf(rSettings, rLookup).filter { it !== sheet }.forEach { hideSheet(it) }
+        scrim.isClickable = modal
+        scrim.animate().cancel()
+        if (scrim.visibility != View.VISIBLE) { scrim.visibility = View.VISIBLE; scrim.alpha = 0f }
+        scrim.animate().alpha(1f).setDuration(200).start()
+        if (sheet.visibility == View.VISIBLE) return            // already up: the lookup is reused for the next word
+        sheet.animate().cancel()
+        sheet.visibility = View.VISIBLE
+        sheet.alpha = 0f
+        sheet.post {
+            sheet.translationY = sheet.height * 1.05f
+            sheet.alpha = 1f
+            sheet.animate().translationY(0f).setDuration(260).setInterpolator(DecelerateInterpolator()).start()
+        }
+    }
+
+    private fun hideSheet(s: View?) {
+        s ?: return
+        if (s.visibility != View.VISIBLE) return
+        s.animate().cancel()
+        s.animate().translationY(s.height * 1.05f).setDuration(220).withEndAction { s.visibility = View.GONE }.start()
+    }
+
+    private fun rScrimOff() {
+        val sc = rScrim ?: return
+        if (sc.visibility != View.VISIBLE) return
+        sc.animate().cancel()
+        sc.animate().alpha(0f).setDuration(200).withEndAction { sc.visibility = View.GONE }.start()
+    }
+
+    private fun rHideAll() { hideSheet(rSettings); hideSheet(rLookup); rScrimOff() }
+    private fun rCloseLookup() { hideSheet(rLookup); if (rSettings?.visibility != View.VISIBLE) rScrimOff() }
+
+    private fun rSheet(t: RTheme, content: LinearLayout): View {
+        content.setPadding(dp(18), dp(14), dp(18), dp(18))
+        val r = dp(18).toFloat()
+        return CappedScroll(this).apply {
+            isVerticalScrollBarEnabled = false
+            background = GradientDrawable().apply { setColor(t.sheet); setStroke(dp(1), t.edge); cornerRadii = floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f) }
+            isClickable = true                                  // taps on the sheet don't reach the page
+            visibility = View.GONE
+            addView(content)
+        }
+    }
+
+    private fun rRow(t: RTheme, name: String, control: View, grow: Boolean = true) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(12), 0, dp(12))
+        addView(label(name, 14f, t.mut).apply { minWidth = dp(78) })
+        if (grow) addView(control, LinearLayout.LayoutParams(0, -2, 1f))
+        else addView(FrameLayout(this@MainActivity).apply { addView(control, FrameLayout.LayoutParams(dp(46), dp(26), Gravity.END)) }, LinearLayout.LayoutParams(0, -2, 1f))
+    }
+
+    private fun rSeg(t: RTheme, names: List<String>, picked: () -> Int, pick: (Int) -> Unit): LinearLayout {
+        val box = LinearLayout(this).apply {
+            background = GradientDrawable().apply { setColor(Color.TRANSPARENT); cornerRadius = dp(10).toFloat(); setStroke(dp(1), t.edge) }
+            clipToOutline = true
+        }
+        val chips = names.map { label(it, 13f, t.mut).apply { gravity = Gravity.CENTER; setPadding(dp(4), dp(8), dp(4), dp(8)) } }
+        fun paintChips() = chips.forEachIndexed { i, c ->
+            val on = i == picked()
+            c.setBackgroundColor(if (on) t.ac else Color.TRANSPARENT)
+            c.setTextColor(if (on) t.bg else t.mut)
+            c.typeface = if (on) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        }
+        chips.forEachIndexed { i, c -> c.setOnClickListener { pick(i); paintChips() }; box.addView(c, LinearLayout.LayoutParams(0, -2, 1f)) }
+        paintChips()
+        return box
+    }
+
+    private fun rSlider(t: RTheme, min: Int, max: Int, now: Int, change: (Int) -> Unit) = SeekBar(this).apply {
+        this.max = max - min
+        progress = (now - min).coerceIn(0, max - min)
+        progressTintList = ColorStateList.valueOf(t.ac); thumbTintList = ColorStateList.valueOf(t.ac)
+        progressBackgroundTintList = ColorStateList.valueOf(t.edge)
+        setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(b: SeekBar, v: Int, user: Boolean) { if (user) change(min + v) }
+            override fun onStartTrackingTouch(b: SeekBar) {}
+            override fun onStopTrackingTouch(b: SeekBar) {}
+        })
+    }
+
+    private fun rToggle(t: RTheme, start: Boolean, change: (Boolean) -> Unit): View {
+        var on = start
+        val thumb = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.WHITE) } }
+        return FrameLayout(this).apply {
+            background = round(if (on) t.ac else t.edge, 13)
+            addView(thumb, FrameLayout.LayoutParams(dp(20), dp(20)).apply { setMargins(dp(3), dp(3), 0, 0) })
+            thumb.translationX = if (on) dp(20).toFloat() else 0f
+            setOnClickListener {
+                on = !on
+                background = round(if (on) t.ac else t.edge, 13)
+                thumb.animate().translationX(if (on) dp(20).toFloat() else 0f).setDuration(200).start()
+                change(on)
+            }
+        }
+    }
+
+    // the "Aa" sheet
+    private fun rSettingsBox(t: RTheme): LinearLayout {
+        val box = column()
+        box.addView(label("READING", 12f, t.mut).apply { typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.14f; setPadding(0, 0, 0, dp(12)) })
+        val swatches = LinearLayout(this)
+        rThemes.forEach { th ->
+            val on = th.key == t.key
+            swatches.addView(column().apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                addView(FrameLayout(this@MainActivity).apply {
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.TRANSPARENT); if (on) setStroke(dp(2), t.ac) }
+                    addView(View(this@MainActivity).apply {
+                        background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(th.bg); setStroke(dp(2), t.edge) }
+                    }, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+                }, LinearLayout.LayoutParams(dp(52), dp(52)))
+                addView(label(th.name, 11f, if (on) t.ink else t.mut).apply { setPadding(0, dp(5), 0, 0) })
+                setOnClickListener { if (!on) { prefs.edit().putString("rTheme", th.key).apply(); readerScreen(rStem, true, reader?.anchor() ?: -1) } }
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        box.addView(swatches)
+        val soon = { handler.removeCallbacks(rApplyTask); handler.postDelayed(rApplyTask, 60) }
+        box.addView(rRow(t, "Font", rSeg(t, listOf("Serif", "Sans", "Mono"), { prefs.getInt("rFont", 0) }) { prefs.edit().putInt("rFont", it).apply(); rApply() }))
+        box.addView(rRow(t, "Size", rSlider(t, 16, 32, prefs.getInt("rSize", 21)) { prefs.edit().putInt("rSize", it).apply(); soon() }))
+        box.addView(rRow(t, "Spacing", rSlider(t, 25, 40, Math.round(prefs.getFloat("rLh", 1.55f) * 20f)) { prefs.edit().putFloat("rLh", it / 20f).apply(); soon() }))
+        box.addView(rRow(t, "Margins", rSlider(t, 6, 22, prefs.getInt("rMargin", 26) / 2) { prefs.edit().putInt("rMargin", it * 2).apply(); soon() }))
+        box.addView(rRow(t, "Layout", rSeg(t, listOf("Paged", "Scroll"), { if (prefs.getBoolean("rPaged", true)) 0 else 1 }) { prefs.edit().putBoolean("rPaged", it == 0).apply(); rApply() }))
+        box.addView(rRow(t, "Justify", rToggle(t, prefs.getBoolean("rJustify", true)) { prefs.edit().putBoolean("rJustify", it).apply(); rApply() }, false))
+        box.addView(rRow(t, "Follow audio", rToggle(t, prefs.getBoolean("rFollow", true)) { prefs.edit().putBoolean("rFollow", it).apply() }, false))
+        return box
+    }
+
+    private fun rApply() {
+        val t = rTheme()
+        val r = reader ?: return
+        val m = dp(prefs.getInt("rMargin", 26))
+        r.style(rFace(false), rFace(true), sp(prefs.getInt("rSize", 21)), prefs.getFloat("rLh", 1.55f), m.toFloat(),
+            prefs.getBoolean("rJustify", true), prefs.getBoolean("rPaged", true), t.ink, t.mut, t.hl)
+        rPg?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.leftMargin = m; v.layoutParams = it } }
+        rPc?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.rightMargin = m; v.layoutParams = it } }
+    }
+
+    // the word lookup: the same levels as the other themes, as a sheet from the bottom
+    private fun readerLookup(shown: String, meaning: String, level: Int?, phrase: Term?, save: (Int) -> Unit, onPhrase: () -> Unit) {
+        val t = rTheme()
+        val box = rLookupBox ?: return
+        box.removeAllViews()
+        box.addView(label(shown, 26f, t.ink).apply { typeface = rFace(true) })
+        val mv = label(meaning.ifEmpty { "No definition found. Tap another word to extend." }, 17f, t.ink).apply { setPadding(0, dp(2), 0, dp(14)) }
+        mv.measure(View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.widthPixels - dp(36), View.MeasureSpec.EXACTLY), View.MeasureSpec.UNSPECIFIED)
+        val tall = (resources.displayMetrics.heightPixels * 0.34f).toInt()
+        box.addView(ScrollView(this).apply { addView(mv) }, LinearLayout.LayoutParams(-1, mv.measuredHeight.coerceIn(dp(40), tall)))
+        box.addView(label("Tap a level to save (1 = new, 5 = known)", 12f, t.mut).apply { setPadding(0, 0, 0, dp(6)) })
+        box.addView(LinearLayout(this).apply {
+            (1..5).forEach { n ->
+                val cur = level == n
+                addView(SquareText(this@MainActivity).apply {
+                    text = if (cur) "$n ✓" else "$n"
+                    textSize = 17f; setTextColor(if (n <= 2) Color.BLACK else t.ink); gravity = Gravity.CENTER
+                    background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (n >= 5) t.edge else solid(n, t.sheet)); if (cur) setStroke(dp(2), t.ink) }
+                    setOnClickListener { save(n) }
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(5), dp(4), dp(5), dp(4)) })
+            }
+        })
+        fun rbtn(name: String, go: () -> Unit) = label(name, 14f, t.ink).apply {
+            typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(0, dp(11), 0, dp(11))
+            background = round(Color.TRANSPARENT, 10).apply { setStroke(dp(1), t.edge) }
+            setOnClickListener { go() }
+        }
+        box.addView(LinearLayout(this).apply {
+            addView(rbtn(if (level == 0) "Ignored ✓" else "Ignore") { save(0) }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(5) })
+            addView(rbtn("Close") { clearSelection() }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(5) })
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        if (phrase != null) box.addView(label("Phrase: ${phrase.parts.joinToString(" ")} ›", 14f, 0xFF4DA6E8.toInt()).apply {
+            setPadding(0, dp(12), 0, 0); setOnClickListener { onPhrase() }
+        })
+        rShow(rLookup, false)                                   // dims the page but lets taps through, so more words can be added to a phrase
+    }
+
+    // the lesson screen of the Reader theme
+    private fun readerScreen(stem: String, settingsOpen: Boolean = false, anchor: Int = -1) {
+        rStem = stem
+        list = null
+        rFirstReveal = true
+        val t = rTheme()
+        val root = FrameLayout(this).apply { setBackgroundColor(t.bg) }
+        val col = column()
+
+        // top bar: back, title, Aa
+        val back = FrameLayout(this).apply {
+            contentDescription = "Back"
+            addView(icon(R.drawable.ic_chev, t.ink), FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            setOnClickListener { onBackPressed() }
+        }
+        val title = label(stem, 12f, t.mut).apply {
+            gravity = Gravity.CENTER; isAllCaps = true; letterSpacing = 0.14f; maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+        }
+        val aa = label("Aa", 18f, t.ink).apply {
+            gravity = Gravity.CENTER; typeface = rFace(true); contentDescription = "Text settings"
+            setOnClickListener { rShow(rSettings, true) }
+        }
+        val top = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0); setBackgroundColor(t.bg)
+            addView(back, LinearLayout.LayoutParams(dp(42), dp(42)))
+            addView(title, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(aa, LinearLayout.LayoutParams(dp(42), dp(42)))
+        }
+        col.addView(top, LinearLayout.LayoutParams(-1, dp(50)))
+        val chrome = mutableListOf<View>(top)
+        queueLabel = null
+        if (Playback.queue != null) {
+            val info = label("", 11f, t.mut).apply { gravity = Gravity.CENTER; setPadding(dp(16), 0, dp(16), dp(4)) }
+            queueLabel = info; chrome.add(info); col.addView(info); showQueueInfo()
+        }
+
+        // the page
+        val rv = ReaderView(this)
+        reader = rv
+        rv.anchorOff = anchor.coerceAtLeast(0)
+        rv.setContent(rText, rParas)
+        val sv = ScrollView(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
+        sv.addView(rv, FrameLayout.LayoutParams(-1, -2))
+        rv.scroller = sv
+        sv.setOnScrollChangeListener { _, _, _, _, _ -> rv.scrolled() }
+        val hint = label("", 12f, Color.WHITE).apply { background = round(0xB3000000.toInt(), 20); setPadding(dp(12), dp(6), dp(12), dp(6)); alpha = 0f }
+        rHintView = hint
+        val stage = FrameLayout(this)
+        stage.addView(sv, FrameLayout.LayoutParams(-1, -1))
+        stage.addView(hint, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_HORIZONTAL))
+        stage.addOnLayoutChangeListener { _, l, tp, r, b, _, _, _, _ ->
+            rv.setViewport(r - l, b - tp)
+            val lp = hint.layoutParams as FrameLayout.LayoutParams
+            val m = ((b - tp) * 0.38f).toInt()
+            if (lp.topMargin != m) { lp.topMargin = m; hint.post { hint.requestLayout() } }
+        }
+        col.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // footer: page, progress line, percent
+        val foot = FrameLayout(this)
+        val bar = View(this).apply { setBackgroundColor(t.ac); pivotX = 0f; scaleX = 0f }
+        val pg = label("", 11f, t.mut).apply { letterSpacing = 0.05f }
+        val pc = label("", 11f, t.mut).apply { letterSpacing = 0.05f }
+        foot.addView(bar, FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP))
+        foot.addView(pg, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.START))
+        foot.addView(pc, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
+        rPg = pg; rPc = pc
+        rv.onProgress = { f, text -> pg.text = text; pc.text = "${Math.round(f * 100)}%"; bar.animate().scaleX(f).setDuration(250).start() }
+        col.addView(foot, LinearLayout.LayoutParams(-1, dp(30)))
+
+        // player: seek bar and the usual controls
+        val bottom = column().apply { setBackgroundColor(t.bg) }
+        bottom.addView(View(this).apply { setBackgroundColor(t.edge) }, LinearLayout.LayoutParams(-1, dp(1)))
+        addSeekBar(bottom, t.ac, t.edge)
+        bottom.addView(controls(t.ac, t.mut, true))
+        rPlayer = bottom; chrome.add(bottom)
+        col.addView(bottom)
+        rChrome = chrome; rBare = false
+        root.addView(col, FrameLayout.LayoutParams(-1, -1))
+
+        // sheets
+        val scrim = View(this).apply { setBackgroundColor(0x66000000); alpha = 0f; visibility = View.GONE
+            setOnClickListener { rHideAll(); if (selLine >= 0) clearSelection() } }
+        val settingsSheet = rSheet(t, rSettingsBox(t))
+        val lookupBox = column()
+        val lookupSheet = rSheet(t, lookupBox)
+        rLookupBox = lookupBox
+        root.addView(scrim, FrameLayout.LayoutParams(-1, -1))
+        root.addView(settingsSheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        root.addView(lookupSheet, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
+        rScrim = scrim; rSettings = settingsSheet; rLookup = lookupSheet
+
+        rv.onWordTap = { off -> readerWord(off) }
+        rv.onBlank = { if (selLine >= 0) { clearSelection(); true } else if (rSettings?.visibility == View.VISIBLE) { rHideAll(); true } else false }
+        rv.onCenter = { rToggleChrome() }
+        rv.onHold = { off -> readerHold(off) }
+
+        window.statusBarColor = t.bg
+        window.navigationBarColor = t.bg
+        lightBars(!rDark(t))
+        setContentView(root)
+        rApply()
+        rMarksFor = null
+        readerSync()
+        readerCurrent(current, anchor < 0)
+        if (settingsOpen) { settingsSheet.visibility = View.VISIBLE; scrim.visibility = View.VISIBLE; scrim.alpha = 1f; scrim.isClickable = true }
+        if (!prefs.getBoolean("rHint", false)) {
+            prefs.edit().putBoolean("rHint", true).apply()
+            handler.postDelayed({ rHint("Tap the right edge to turn the page") }, 600)
+        }
+    }
+
     private fun lookup(tapped: String) {
         if (player?.isPlaying == true) toggle()
         for (w in forms(tapped.lowercase().replace('’', '\''))) {
@@ -1606,7 +2147,7 @@ class MainActivity : Activity() {
             put("words", w, JSONObject().put("def", meaning).put("level", 0).put("lesson", old?.optString("lesson") ?: key)
                 .put("at", System.currentTimeMillis()))
             saved = merged()
-            transcript.notifyDataSetChanged()
+            refresh()
             if (player == null) browse()
             dialog.dismiss()
         })
@@ -1773,7 +2314,7 @@ class MainActivity : Activity() {
     }
     // end = false: only the player goes (another lesson is about to open); true: the lesson is over, service and notification too
     private fun close(end: Boolean = true) {
-        tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick)
+        tip?.dismiss(); tip = null; selLine = -1; readerDetach(); savePosition(); handler.removeCallbacks(tick)
         if (end) Playback.release() else Playback.drop()
         playIcon = null; seekBar = null; queueLabel = null
         window.decorView.keepScreenOn = false

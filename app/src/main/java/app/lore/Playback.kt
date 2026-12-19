@@ -33,6 +33,7 @@ object Playback {
     var queueAt = 0
     var random = false
     var times = 1
+    var crashHooked = false                                 // the crash reporter is installed once per process
     var round = 1                                           // which of those plays the current audio is on
 
     private var app: Context? = null

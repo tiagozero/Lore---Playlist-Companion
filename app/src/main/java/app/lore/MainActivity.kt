@@ -80,6 +80,8 @@ class MainActivity : Activity() {
         get() = Playback.speed
         set(v) { Playback.speed = v }
     private var repeat = false
+    private var queueLabel: TextView? = null                    // "Audio 3 of 24 · play 2 of 3" under the title while Play all runs
+    private var baseSubtitle = ""
     private var shown = false                                   // in front and screen on: otherwise nothing is redrawn
     private var lastSave = 0L
     private var list: ListView? = null
@@ -95,7 +97,32 @@ class MainActivity : Activity() {
         tab = state?.getInt("tab") ?: 0
         saved = merged()
         if (Playback.player != null && pickUp()) return
+        // opening screen on a fresh start only: not when the screen is rebuilt (theme change) or audio is already playing
+        if (state == null) {
+            splash()
+            handler.postDelayed({ if (!isFinishing && !isDestroyed && !splashDone) start() }, 2500)
+        } else start()
+    }
+
+    private var splashDone = false
+    private fun start() {
+        splashDone = true
         prefs.getString("tree", null)?.let { open(Uri.parse(it)) } ?: browse()
+    }
+
+    // opening screen: the LORE logo on black, COMPANION at the bottom
+    private fun splash() {
+        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo); scaleType = ImageView.ScaleType.FIT_CENTER },
+            FrameLayout.LayoutParams(dp(270), dp(97), Gravity.CENTER))
+        root.addView(label("COMPANION", 13f, muted).apply {
+            typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+            letterSpacing = 0.42f
+            setPadding((0.42f * textSize).toInt(), 0, 0, 0)      // balances the space after the last letter
+        }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(56) })
+        window.statusBarColor = Color.BLACK
+        window.navigationBarColor = Color.BLACK
+        setContentView(root)
     }
     override fun onSaveInstanceState(out: Bundle) { out.putInt("tab", tab); super.onSaveInstanceState(out) }
     override fun onStart() {
@@ -116,7 +143,7 @@ class MainActivity : Activity() {
         savePosition(); handler.removeCallbacks(tick)
         Playback.stepLine = null
         player?.setOnCompletionListener { Playback.release() }
-        playIcon = null; seekBar = null
+        playIcon = null; seekBar = null; queueLabel = null
     }
 
     // Android closed this screen while the lesson kept playing: show it again without restarting the audio
@@ -369,7 +396,7 @@ class MainActivity : Activity() {
         val count = saved.keys().asSequence().count { saved.getJSONObject(it).optString("lesson") == k }
         val course = k.substringBeforeLast('/', "Lesson").substringAfterLast('/')
         card(into, if (plain) R.drawable.ic_book else R.drawable.ic_mic, name.dropLast(4), "$course · $count words",
-            if (ms > 0) "Continue" else "Play", pct, hold, tap)
+            "", pct, hold, tap)                                 // no button: tapping the card opens the lesson
     }
 
     private class Term(val parts: List<String>, val separable: Boolean, val translation: String, val lemma: String)
@@ -648,15 +675,15 @@ class MainActivity : Activity() {
             2 -> vocabulary(body)
             3 -> stats(body)
             else -> {
-                card(body, R.drawable.ic_vocab, "Import", "Merge a backup file", "Import") {
+                card(body, R.drawable.ic_vocab, "Import", "Merge a backup file", "") {
                     startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*"), 3)
                 }
-                card(body, R.drawable.ic_vocab, "Export", "Data or stats", "Export") { exportDialog() }
+                card(body, R.drawable.ic_vocab, "Export", "Data or stats", "") { exportDialog() }
                 card(body, R.drawable.ic_cap, "Folder",
-                    if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "Change") { folderDialog() }
-                card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "Edit") { fontDialog() }
-                card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "Change") { goalDialog() }
-                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + " · JSON and TXT lessons always use Midnight", "Change") { themeDialog() }
+                    if (folders().isEmpty()) "Single folder" else "Single folder + ${folders().size} playlist folders", "") { folderDialog() }
+                card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "") { fontDialog() }
+                card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "") { goalDialog() }
+                card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + " · JSON and TXT lessons always use Midnight", "") { themeDialog() }
                 body.addView(label("v29", 12f, muted))
             }
         }
@@ -683,7 +710,7 @@ class MainActivity : Activity() {
 
     private fun home(body: LinearLayout) {
         if (tree == null) {
-            card(body, R.drawable.ic_cap, "Lessons folder", "Choose it to start", "Open") {
+            card(body, R.drawable.ic_cap, "Lessons folder", "Choose it to start", "") {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
             }
             return
@@ -712,7 +739,7 @@ class MainActivity : Activity() {
         val folder = stack.toList()
         val (here, hereTexts) = layout(folder.last().first)
         for (d in children(folder.last().first).filter { it.dir && plain(it.name) !in reserved } + here) {
-            if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "Open") { stack.add(d.id to d.name); browse() }
+            if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "") { stack.add(d.id to d.name); browse() }
             else lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, hereTexts)), {            }) { fromPlaylist = false; lesson(d, folder) }
         }
     }
@@ -738,7 +765,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Export")
             .setItems(arrayOf("Data  (words and positions)", "Stats  (time and lessons)")) { _, i ->
                 exportStats = i == 1
-                val name = if (i == 1) "lore-player-stats-${dayFormat.format(java.util.Date())}.json" else "lore-player-data.json"
+                val name = if (i == 1) "lore-companion-stats-${dayFormat.format(java.util.Date())}.json" else "lore-companion-data.json"
                 startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json")
                     .putExtra(Intent.EXTRA_TITLE, name), 2)
             }.setNegativeButton("Cancel", null).show()
@@ -787,31 +814,44 @@ class MainActivity : Activity() {
             arrayOf(DC.Document.COLUMN_DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null }
     } catch (e: Exception) { null } ?: "Unavailable folder"
 
+    private class Pl(val saved: String, val rootName: String, val id: String, val name: String, val episodes: List<Doc>)
+
+    // every playlist in the chosen folders: the folder itself, plus any subfolder that holds episodes
+    private fun playlists(): List<Pl> {
+        val out = mutableListOf<Pl>()
+        for (saved in folders()) {
+            val root = Uri.parse(saved)
+            tree = root
+            val rootId = DC.getTreeDocumentId(root)
+            val rootName = folderName(root)
+            val lists = listOf(rootId to rootName) + children(rootId)
+                .filter { it.dir && plain(it.name) !in reserved }.map { it.id to it.name }
+            for ((id, name) in lists) {
+                val episodes = layout(id).first
+                if (episodes.isEmpty() && (id != rootId || lists.size > 1)) continue
+                out.add(Pl(saved, rootName, id, name, episodes))
+            }
+        }
+        tree = mainTree
+        return out
+    }
+
     private fun playlist(body: LinearLayout) {
         openList?.let { (listSaved, id, name) ->
             if (listSaved in folders()) { episodesPage(body, listSaved, id, name); return }
             openList = null
         }
         if (folders().isEmpty()) body.addView(label("No playlists yet. In Settings > Folder, choose Multiple folders.", 14f, muted))
-        for (saved in folders()) {
-            val root = Uri.parse(saved)
-            tree = root
-            val rootId = DC.getTreeDocumentId(root)
-            val rootName = folderName(root)
-            // the folder itself, plus any subfolder that holds episodes
-            val lists = listOf(rootId to rootName) + children(rootId)
-                .filter { it.dir && plain(it.name) !in reserved }.map { it.id to it.name }
-            for ((id, name) in lists) {
-                val episodes = layout(id).first
-                if (episodes.isEmpty() && (id != rootId || lists.size > 1)) continue
-                card(body, R.drawable.ic_playlist, name, "${episodes.size} episodes · hold to remove",
-                    "Open", hold = { removeFolder(saved, rootName) }) {
-                    openList = Triple(saved, id, name)
-                    browse()
-                }
+        val all = playlists()
+        if (all.any { it.episodes.isNotEmpty() })
+            card(body, R.drawable.ic_play, "Play all", "Pick playlists · in order or random · repeat", "") { playDialog(all, null) }
+        for (p in all) {
+            card(body, R.drawable.ic_playlist, p.name, "${p.episodes.size} episodes · hold to remove",
+                "", hold = { removeFolder(p.saved, p.rootName) }) {
+                openList = Triple(p.saved, p.id, p.name)
+                browse()
             }
         }
-        tree = mainTree
     }
 
     // one playlist on its own page: its episodes, with a way back to all playlists
@@ -822,11 +862,140 @@ class MainActivity : Activity() {
         card(body, R.drawable.ic_playlist, "All playlists", "Go back", "Back") { openList = null; browse() }
         val (episodes, episodeTexts) = layout(id)
         if (episodes.isEmpty()) body.addView(label("No episodes in this playlist.", 14f, muted))
+        else card(body, R.drawable.ic_play, "Play all", "This playlist · in order or random · repeat", "") { playDialog(playlists(), listSaved to id) }
         val folder = listOf(rootId to "Playlists", id to name)
         for (d in episodes) lessonCard(body, path(folder, d.name), d.name, isPlain(pickText(d, episodeTexts)), {}) {
             tree = root; fromPlaylist = true; lesson(d, folder)
         }
         tree = mainTree
+    }
+
+    // ---- Play all: choose playlists, order and how many times each audio plays, then run them as one queue
+
+    private fun heading(title: String, hint: String? = null) = column().apply {
+        setPadding(0, dp(18), 0, dp(8))
+        addView(label(title.uppercase(), 11f, muted).apply { typeface = Typeface.DEFAULT_BOLD; letterSpacing = 0.08f })
+        hint?.let { addView(label(it, 12f, muted).apply { setPadding(0, dp(2), 0, 0) }) }
+    }
+
+    // only = the playlist to tick at the start (its folder and id); null ticks them all
+    private fun playDialog(everything: List<Pl>, only: Pair<String, String>?) {
+        val all = everything.filter { it.episodes.isNotEmpty() }
+        if (all.isEmpty()) { toast("No audios to play yet."); return }
+        var random = prefs.getInt("playOrder", 0) == 1
+        var times = prefs.getInt("playTimes", 1).coerceIn(1, 20)
+        val body = column().apply { setPadding(dp(20), dp(8), dp(20), dp(4)) }
+
+        // playlists: "All playlists" ticks or clears every one, and follows them when they are ticked by hand
+        fun checkBox(text: String, on: Boolean) = CheckBox(this).apply {
+            this.text = text; textSize = 15f; setTextColor(ink); isChecked = on
+            buttonTintList = ColorStateList.valueOf(green)
+            setPadding(dp(8), dp(10), dp(8), dp(10))
+        }
+        val boxes = all.map { p -> checkBox("${p.name} · ${p.episodes.size} audios", only == null || (p.saved to p.id) == only) }
+        val allBox = checkBox("All playlists · ${all.sumOf { it.episodes.size }} audios", boxes.all { it.isChecked })
+        var syncing = false
+        allBox.setOnCheckedChangeListener { _, on -> if (!syncing) { syncing = true; boxes.forEach { it.isChecked = on }; syncing = false } }
+        boxes.forEach { b -> b.setOnCheckedChangeListener { _, _ -> if (!syncing) { syncing = true; allBox.isChecked = boxes.all { it.isChecked }; syncing = false } } }
+        body.addView(heading("Playlists"))
+        body.addView(allBox)
+        boxes.forEach { body.addView(it) }
+
+        body.addView(heading("Order"))
+        body.addView(segmented(listOf("In order", "Random"), { if (random) 1 else 0 }) { random = it == 1 })
+
+        // repeat: how many times each audio plays before the next one starts
+        body.addView(heading("Repeat each audio", "It plays this many times, then the next audio starts"))
+        val timesValue = label("", 16f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER }
+        fun showTimes() { timesValue.text = if (times == 1) "Once" else "$times times" }
+        fun stepper(text: String, delta: Int) = label(text, 18f, green).apply {
+            gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD; background = round(soft, 12)
+            setOnClickListener { times = (times + delta).coerceIn(1, 20); showTimes() }
+        }
+        showTimes()
+        body.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(stepper("−", -1), LinearLayout.LayoutParams(dp(56), dp(44)))
+            addView(timesValue, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(stepper("+", 1), LinearLayout.LayoutParams(dp(56), dp(44)))
+        })
+
+        val dialog = AlertDialog.Builder(this).setTitle("Play all")
+            .setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("Cancel", null).setPositiveButton("Play", null).create()
+        dialog.window?.setBackgroundDrawable(round(surface, 20))
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {      // set here so an empty choice keeps the dialog open
+            val chosen = all.filterIndexed { i, _ -> boxes[i].isChecked }
+            if (chosen.isEmpty()) { toast("Choose at least one playlist."); return@setOnClickListener }
+            prefs.edit().putInt("playOrder", if (random) 1 else 0).putInt("playTimes", times).apply()
+            dialog.dismiss()
+            startQueue(chosen, random, times)
+        }
+    }
+
+    private fun startQueue(chosen: List<Pl>, random: Boolean, times: Int) {
+        val items = chosen.flatMap { p ->
+            val root = Uri.parse(p.saved)
+            val folder = listOf(DC.getTreeDocumentId(root) to "Playlists", p.id to p.name)
+            p.episodes.map { QueueItem(it, root, folder) }
+        }
+        if (items.isEmpty()) { toast("No audios in the selected playlists."); return }
+        Playback.queue = if (random) items.shuffled() else items      // shuffled once, so every audio plays exactly once
+        Playback.random = random
+        Playback.times = times
+        playQueueAt(0)
+    }
+
+    // open the audio at this place in the queue and start it; an audio that can't be opened is skipped
+    private fun playQueueAt(start: Int) {
+        val q = Playback.queue ?: return
+        for (i in start until q.size) {
+            Playback.queueAt = i
+            Playback.round = 1
+            tree = q[i].tree
+            fromPlaylist = false
+            if (lesson(q[i].audio, q[i].folder, viaQueue = true)) { toggle(); return }
+        }
+        Playback.release()
+        toast("Can't open the audios of this queue.")
+        browse()
+    }
+
+    // the audio reached its end: play it again, or move on once it has played the chosen number of times
+    private fun queueEnded() {
+        val q = Playback.queue ?: return
+        if (Playback.round < Playback.times) {
+            Playback.round++
+            Playback.subtitle = baseSubtitle + queueSuffix()
+            clearSelection(); current = -1
+            if (shown) { transcript.notifyDataSetChanged(); list?.setSelection(0) }
+            try { player?.seekTo(0) } catch (e: IllegalStateException) { return }
+            Playback.play(this)
+            showPlay(Playback.playing)
+            showQueueInfo()
+            return
+        }
+        markDone()                                              // counts once, after the last play
+        Playback.ended()
+        if (Playback.queueAt + 1 < q.size) {
+            Playback.stayAwake(this)
+            val next = Playback.queueAt + 1
+            handler.post { playQueueAt(next) }
+        } else {
+            Playback.queue = null
+            showQueueInfo()
+            toast("Play all finished")
+        }
+    }
+
+    private fun queueSuffix() = if (Playback.queue != null && Playback.times > 1) " · ${Playback.round}/${Playback.times}" else ""
+
+    private fun showQueueInfo() {
+        val q = Playback.queue
+        queueLabel?.text = if (q == null) "" else "Audio ${Playback.queueAt + 1} of ${q.size}" +
+            (if (Playback.times > 1) " · play ${Playback.round} of ${Playback.times}" else "") +
+            (if (Playback.random) " · random" else " · in order")
     }
 
     private fun removeFolder(saved: String, name: String) {
@@ -937,7 +1106,7 @@ class MainActivity : Activity() {
         else body.addView(label("${words.size} words", 14f, muted))
         for (w in words.take(200)) {
             val o = saved.getJSONObject(w)
-            card(body, R.drawable.ic_vocab, w, levelText(o), "Open") { wordDialog(w, o.getString("def")) }
+            card(body, R.drawable.ic_vocab, w, levelText(o), "") { wordDialog(w, o.getString("def")) }
         }
     }
 
@@ -1057,8 +1226,13 @@ class MainActivity : Activity() {
     }
     private fun isPlain(text: Doc?) = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
 
-    private fun lesson(audio: Doc, folder: List<Pair<String, String>>, adopt: Boolean = false) {
-        if (!adopt) close(false)                                // keep the playback service alive between lessons
+    // viaQueue: opened by Play all, so the queue stays and the audio starts from its beginning.
+    // Any other lesson ends the queue. Returns false when the audio can't be opened.
+    private fun lesson(audio: Doc, folder: List<Pair<String, String>>, adopt: Boolean = false, viaQueue: Boolean = false): Boolean {
+        if (!adopt) {
+            close(false)                                        // keep the playback service alive between lessons
+            if (!viaQueue) Playback.queue = null
+        }
         val (episodes, texts) = layout(folder.last().first)
         val stem = audio.name.dropLast(4)
         val text = pickText(audio, texts)
@@ -1075,10 +1249,11 @@ class MainActivity : Activity() {
                 setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)   // keeps the CPU awake while it plays
                 setDataSource(this@MainActivity, uri(audio))
                 prepare()
-                seekTo(prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
+                if (!viaQueue) seekTo(prefs.obj("pos").optJSONObject(key)?.optInt("ms") ?: 0)
             }
             p.setOnCompletionListener {
                 showPlay(false)
+                if (Playback.queue != null) { queueEnded(); return@setOnCompletionListener }
                 markDone()
                 Playback.ended()
                 val next = episodes.getOrNull(episodes.indexOfFirst { it.id == audio.id } + 1)
@@ -1086,15 +1261,23 @@ class MainActivity : Activity() {
             }
             player = p
             Playback.title = stem
-            Playback.subtitle = key.substringBeforeLast('/', "").substringAfterLast('/').ifEmpty { "Lore Player" }
+            baseSubtitle = key.substringBeforeLast('/', "").substringAfterLast('/').ifEmpty { "Lore Companion" }
+            Playback.subtitle = baseSubtitle + queueSuffix()
             Playback.stepLine = { d -> step(d) }
             Playback.service?.update()
-        } catch (e: Exception) { close(); toast("Can't open this lesson: ${e.message}"); return }
+        } catch (e: Exception) { close(!viaQueue); toast("Can't open this lesson: ${e.message}"); return false }
         put("last", "item", entry(audio, folder))
         remember(audio, folder)
         current = -1
         val root = column()
         root.addView(row(TextView(this).apply { this.text = stem; textSize = 16f; setTextColor(ink); setPadding(32, 24, 32, 8) }))
+        queueLabel = null
+        if (Playback.queue != null) {
+            val info = label("", 12f, muted).apply { setPadding(32, 0, 32, 8) }
+            queueLabel = info
+            root.addView(info)
+            showQueueInfo()
+        }
         list = ListView(this).apply {
             adapter = transcript
             setOnScrollListener(object : AbsListView.OnScrollListener {
@@ -1108,6 +1291,7 @@ class MainActivity : Activity() {
         paint(root)
         setContentView(root)
         handler.post(tick)
+        return true
     }
 
     private fun showPlay(on: Boolean) {
@@ -1591,7 +1775,7 @@ class MainActivity : Activity() {
     private fun close(end: Boolean = true) {
         tip?.dismiss(); tip = null; selLine = -1; savePosition(); handler.removeCallbacks(tick)
         if (end) Playback.release() else Playback.drop()
-        playIcon = null; seekBar = null
+        playIcon = null; seekBar = null; queueLabel = null
         window.decorView.keepScreenOn = false
     }
 
@@ -1617,7 +1801,7 @@ class MainActivity : Activity() {
                 }
                 3 -> {
                     val json = JSONObject(contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() })
-                    require(json.optString("format") in listOf("lore-player", "lore-player-stats")) { "not a Lore Player backup" }
+                    require(json.optString("format") in listOf("lore-player", "lore-player-stats")) { "not a Lore Companion backup" }
                     // merge: for each word and lesson, the newer entry wins
                     for (name in listOf("words", "pos")) {
                         val mine = prefs.obj(name)

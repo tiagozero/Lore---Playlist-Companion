@@ -4,7 +4,7 @@
   <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
   <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
   <uses-permission android:name="android.permission.WAKE_LOCK"/>
-  <application android:label="Lore Player" android:icon="@mipmap/ic_launcher" android:theme="@style/Lore">
+  <application android:label="Lore Companion" android:icon="@mipmap/ic_launcher" android:theme="@style/Lore">
     <activity android:name=".MainActivity" android:exported="true"
         android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|uiMode|keyboardHidden">
       <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>

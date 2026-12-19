@@ -8,8 +8,12 @@ import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
+
+// One audio waiting in the "Play all" queue: the file, the playlist folder tree it lives in, and its folder path
+class QueueItem(val audio: Doc, val tree: Uri, val folder: List<Pair<String, String>>)
 
 // The one MediaPlayer of the app and everything around it that has to survive the screen turning off:
 // audio focus, "headphones unplugged", speed, and the link to the foreground service that shows the
@@ -22,6 +26,14 @@ object Playback {
     var speed = 1f
     // set by the open lesson screen: jump to the previous (-1) or next (1) line; false if it can't
     var stepLine: ((Int) -> Boolean)? = null
+
+    // "Play all" (Playlist tab): the audios in the order they play, which one is playing, and how many times
+    // each one plays before the queue moves on. Kept here so it survives the screen turning off.
+    var queue: List<QueueItem>? = null
+    var queueAt = 0
+    var random = false
+    var times = 1
+    var round = 1                                           // which of those plays the current audio is on
 
     private var app: Context? = null
     private var resumeOnGain = false
@@ -129,6 +141,7 @@ object Playback {
     }
 
     fun release() {
+        queue = null
         resumeOnGain = false
         unwatchNoisy()
         dropFocus()

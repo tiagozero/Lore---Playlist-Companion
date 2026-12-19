@@ -1,8 +1,8 @@
 <resources>
-  <!-- Android 12+: the system opening screen is plain black (no old icon), then the app's own LORE screen follows -->
+  <!-- Android 12+: the system opening screen is plain black with no icon (it would shrink the logo); the full-size logo is the window background and the app's own cover -->
   <style name="Lore" parent="android:Theme.DeviceDefault.NoActionBar">
     <item name="android:colorAccent">#34D399</item>
-    <item name="android:windowBackground">@color/window</item>
+    <item name="android:windowBackground">@drawable/splash_window</item>
     <item name="android:statusBarColor">#111416</item>
     <item name="android:navigationBarColor">#111416</item>
     <item name="android:windowSplashScreenBackground">#000000</item>

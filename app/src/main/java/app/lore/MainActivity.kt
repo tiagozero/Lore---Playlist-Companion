@@ -108,10 +108,36 @@ class MainActivity : Activity() {
         tab = state?.getInt("tab") ?: 0
         val crash = prefs.getString("crash", null)               // the last run crashed: show what happened before anything else
         if (crash != null) { showCrash(crash); return }
+        if (state == null && Playback.player == null) {         // cold start: the logo is drawn first, the real screen is built right after it
+            pendingStart = true
+            splashCover()
+            afterFirstFrame { startApp(true) }
+        } else startApp(false)
+    }
+
+    private var pendingStart = false                            // true until the real screen has been built behind the logo
+    private fun startApp(deferred: Boolean) {
+        pendingStart = false
+        window.setBackgroundDrawableResource(R.color.window)    // the logo window background is only for the first moments
         saved = merged()
         if (Playback.player != null && pickUp()) return
-        launchHome()                                            // starts exactly as before the opening screen existed
-        if (state == null) splashCover()                        // cold start only: a cover on top, which then goes away by itself
+        launchHome()
+        if (deferred) syncTerms()                               // onResume skipped it while the logo was drawn
+    }
+
+    // runs once the first frame (the logo) is on screen; a short timer covers the case that no frame is drawn
+    private fun afterFirstFrame(go: () -> Unit) {
+        var done = false
+        var listener: ViewTreeObserver.OnDrawListener? = null
+        val run = Runnable {
+            if (done) return@Runnable
+            done = true
+            listener?.let { l -> window.decorView.viewTreeObserver.let { if (it.isAlive) it.removeOnDrawListener(l) } }
+            go()
+        }
+        listener = ViewTreeObserver.OnDrawListener { handler.post(run) }
+        window.decorView.viewTreeObserver.addOnDrawListener(listener)
+        handler.postDelayed(run, 400)
     }
 
     private fun launchHome() {
@@ -563,6 +589,11 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (pendingStart) return                                // the logo is still being shown: terms load after the home screen is built
+        syncTerms()
+    }
+
+    private fun syncTerms() {
         val before = stamp
         loadTerms()
         if (before != stamp) { if (player == null) { if (!reviewing) browse() } else refresh() }

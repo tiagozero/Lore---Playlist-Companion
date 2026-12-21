@@ -1502,53 +1502,70 @@ class MainActivity : Activity() {
 
     private fun leaveReview() { reviewing = false; deck.clear(); browse() }
 
-    private fun pill(text: String, filled: Boolean, action: () -> Unit) = label(text, 16f, if (filled) Color.BLACK else ink).apply {
-        typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; setPadding(0, dp(16), 0, dp(16))
-        background = round(if (filled) green else page, 24).apply { if (!filled) setStroke(dp(1), edge) }
+    // the flashcards have their own dark "dictionary" look, whatever the app theme
+    private val dictPage = Color.parseColor("#101113")
+    private val dictCard = Color.parseColor("#1B1D20")
+    private val dictInk = Color.parseColor("#ECEBE6")
+    private val dictMuted = Color.parseColor("#9A9B9F")
+
+    private fun serif(t: String, size: Float, color: Int, bold: Boolean = false) = label(t, size, color).apply {
+        typeface = rAsset(if (bold) "Literata-Bold" else "Literata-Regular", Typeface.SERIF, bold); gravity = Gravity.CENTER
+    }
+
+    private fun pill(text: String, filled: Boolean, action: () -> Unit) = serif(text, 17f, if (filled) dictPage else dictInk, true).apply {
+        setPadding(0, dp(15), 0, dp(15))
+        background = round(if (filled) dictInk else dictPage, 28).apply { if (!filled) setStroke(dp(1), Color.parseColor("#4A4E55")) }
         setOnClickListener { action() }
     }
+
+    private fun paintCards(root: View) {
+        paint(root)
+        root.setBackgroundColor(dictPage)
+        window.statusBarColor = dictPage
+        window.navigationBarColor = dictPage
+    }
+
+    private fun ipa(w: String): String = db.rawQuery(
+        "SELECT ipa FROM word WHERE word = ? COLLATE NOCASE AND ipa <> '' LIMIT 1", arrayOf(w))
+        .use { if (it.moveToFirst()) "/" + it.getString(0).trim('/') + "/" else "" }
 
     private fun showCard() {
         val w = deck.firstOrNull() ?: return reviewDone()
         val o = saved.getJSONObject(w)
-        val level = o.optInt("level", 1).coerceIn(1, 5)
-        val root = column().apply { setPadding(dp(18), dp(14), dp(18), dp(18)) }
-        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        head.addView(label("Flashcards", 22f, ink).apply { typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, -2, 1f))
-        head.addView(label("${cardsTotal - deck.size} / $cardsTotal", 14f, muted).apply { setPadding(0, 0, dp(14), 0) })
-        head.addView(label("✕", 22f, muted).apply { setPadding(dp(8), dp(8), dp(8), dp(8)); setOnClickListener { leaveReview() } })
+        val root = column().apply { setPadding(dp(16), dp(14), dp(16), dp(16)) }
+        val head = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL or Gravity.END }
+        head.addView(serif("${cardsTotal - deck.size} / $cardsTotal", 15f, dictMuted))
+        head.addView(serif("✕", 22f, dictMuted).apply { setPadding(dp(16), dp(8), dp(4), dp(8)); setOnClickListener { leaveReview() } })
         root.addView(head)
-        root.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = cardsTotal; progress = cardsTotal - deck.size
-            progressTintList = ColorStateList.valueOf(green); progressBackgroundTintList = ColorStateList.valueOf(edge)
-        }, LinearLayout.LayoutParams(-1, dp(8)).apply { topMargin = dp(8); bottomMargin = dp(16) })
 
-        val face = column().apply {
-            gravity = Gravity.CENTER_HORIZONTAL
-            background = round(surface, 20).apply { setStroke(dp(1), edge) }
-            setPadding(dp(20), dp(28), dp(20), dp(20))
-            if (!revealed) setOnClickListener { revealed = true; showCard() }
-        }
-        face.addView(label("Level $level", 12f, if (level <= 2) Color.BLACK else ink).apply {
-            background = round(solid(level), 12); setPadding(dp(10), dp(4), dp(10), dp(4))
-        }, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(20) })
-        face.addView(label(w, 34f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER })
-        if (revealed) {
-            // the saved meaning if there is one, otherwise the dictionary
-            val back = o.optString("def").ifBlank { listOf(portuguese(w), definitions(w)).filter { it.isNotBlank() }.joinToString("\n\n") }
-                .ifBlank { "No definition saved for this word." }
-            face.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(22); bottomMargin = dp(16) })
-            face.addView(ScrollView(this).apply { addView(label(back.trim(), 18f, ink)) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val flip = View.OnClickListener { revealed = !revealed; showCard() }
+        val text = column().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)); setOnClickListener(flip) }
+        fun add(v: View, top: Int = 0) = text.addView(v, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+        if (!revealed) {
+            // long words get smaller type so they stay on one line
+            val size = ((resources.configuration.screenWidthDp - 80) / (w.length * 0.62f)).coerceIn(30f, 76f)
+            add(serif(w, size, dictInk, true).apply { setTextSize(TypedValue.COMPLEX_UNIT_DIP, size) })
+            val sound = ipa(w)
+            if (sound.isNotEmpty()) add(serif(sound, 20f, dictMuted), 10)
         } else {
-            face.addView(label("Tap to show the answer", 14f, muted).apply { setPadding(0, dp(24), 0, 0) })
+            // Portuguese large, then the saved meaning or the dictionary definitions
+            val pt = portuguese(w)
+            val meaning = o.optString("def").ifBlank { definitions(w) }.trim()
+            if (pt.isNotBlank()) add(serif(pt, 34f, dictInk, true))
+            if (meaning.isNotEmpty()) add(serif(meaning, 18f, dictMuted), 14)
+            if (pt.isBlank() && meaning.isEmpty()) add(serif("No definition saved for this word.", 18f, dictMuted))
         }
-        root.addView(face, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(16) })
-        if (!revealed) root.addView(pill("Show answer", true) { revealed = true; showCard() })
-        else root.addView(LinearLayout(this).apply {
-            addView(pill("Again", false) { grade(false) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
-            addView(pill("Good", true) { grade(true) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(6) })
+        val face = ScrollView(this).apply {
+            isFillViewport = true
+            background = round(dictCard, 6).apply { setStroke(dp(1), Color.parseColor("#2E3136")) }
+            addView(text)
+        }
+        root.addView(face, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(10); bottomMargin = dp(14) })
+        root.addView(LinearLayout(this).apply {
+            addView(pill("Again", false) { grade(false) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(5) })
+            addView(pill("Good", true) { grade(true) }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(5) })
         })
-        paint(root)
+        paintCards(root)
         setContentView(root)
     }
 
@@ -1573,11 +1590,11 @@ class MainActivity : Activity() {
     private fun reviewDone() {
         val moved = when (promoted) { 0 -> "none moved up a level"; 1 -> "1 moved up a level"; else -> "$promoted moved up a level" }
         val root = column().apply { gravity = Gravity.CENTER; setPadding(dp(24), dp(24), dp(24), dp(24)) }
-        root.addView(label("Round complete", 26f, ink).apply { typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER })
-        root.addView(label("$cardsTotal words · $moved", 15f, muted).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(28)) })
+        root.addView(serif("Round complete", 40f, dictInk, true))
+        root.addView(serif("$cardsTotal words · $moved", 16f, dictMuted).apply { setPadding(0, dp(10), 0, dp(28)) })
         root.addView(pill("Another round", true) { startReview() })
         root.addView(pill("Back to vocabulary", false) { leaveReview() }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-        paint(root)
+        paintCards(root)
         setContentView(root)
     }
 

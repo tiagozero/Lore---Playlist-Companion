@@ -202,6 +202,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         // finished by the user: stop. Destroyed by the system while the audio plays: let it play on
         if (!isFinishing && Playback.playing) detach() else close()
+        handler.removeCallbacks(folderRefresh)
+        try { contentResolver.unregisterContentObserver(folderObserver) } catch (e: Exception) { }
         super.onDestroy()
     }
 
@@ -249,11 +251,29 @@ class MainActivity : Activity() {
 
     // Folder listings come from the storage provider and can take 100+ ms each. They are kept for 30 s, so
     // opening a lesson right after its folder was shown does not list the folders again.
+    // The cache is emptied when a watched folder changes and whenever the app comes back to the front.
     private val kidsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Doc>>>()
+    // Every folder that gets listed is also watched: new, renamed or deleted files empty the cache and refresh the screen.
+    private val watched = HashSet<String>()
+    private val folderObserver = object : android.database.ContentObserver(Handler(Looper.getMainLooper())) {
+        override fun onChange(selfChange: Boolean) {
+            kidsCache.clear()
+            handler.removeCallbacks(folderRefresh)
+            handler.postDelayed(folderRefresh, 700)             // several changes at once (a copy of many files) give one refresh
+        }
+    }
+    private val folderRefresh = Runnable { if (listsFolders() && player == null && !reviewing && !opening && !pendingStart) browse() }
+    private fun listsFolders() = (tab == 0 && homeView == 3) || tab == 1   // the screens that show folder contents
+    private fun watch(root: Uri, id: String, key: String) {
+        val added = synchronized(watched) { watched.add(key) }
+        if (added) try {
+            contentResolver.registerContentObserver(DC.buildChildDocumentsUriUsingTree(root, id), false, folderObserver)
+        } catch (e: Exception) { }
+    }
     private val digits = Regex("\\d+")
     private fun children(id: String, root: Uri = tree!!): List<Doc> {
         val ck = "$root|$id"
-        kidsCache[ck]?.let { if (System.currentTimeMillis() - it.first < 30000) return it.second }
+        kidsCache[ck]?.let { if (System.currentTimeMillis() - it.first < 10000) return it.second }
         val out = mutableListOf<Doc>()
         var ok = true
         val cols = arrayOf(DC.Document.COLUMN_DOCUMENT_ID, DC.Document.COLUMN_DISPLAY_NAME, DC.Document.COLUMN_MIME_TYPE)
@@ -264,7 +284,7 @@ class MainActivity : Activity() {
         } catch (e: Exception) { ok = false; toast("Can't read the folder. Choose it again.") }
         // natural order: 2 before 10
         val sorted = out.sortedBy { d -> digits.replace(d.name.lowercase()) { it.value.padStart(8, '0') } }
-        if (ok) kidsCache[ck] = System.currentTimeMillis() to sorted
+        if (ok) { kidsCache[ck] = System.currentTimeMillis() to sorted; watch(root, id, ck) }
         return sorted
     }
 
@@ -593,10 +613,15 @@ class MainActivity : Activity() {
         syncTerms()
     }
 
+    private var resumedOnce = false
     private fun syncTerms() {
+        val back = resumedOnce                                  // true when the app returns from the background
+        resumedOnce = true
+        if (back) kidsCache.clear()                             // files may have been added meanwhile: list the folders again
         val before = stamp
         loadTerms()
         if (before != stamp) { if (player == null) { if (!reviewing) browse() } else refresh() }
+        else if (back && listsFolders() && player == null && !reviewing && !opening) browse()
     }
 
     // phrases: blue underline = new, yellow = learning, none = known
@@ -874,16 +899,16 @@ class MainActivity : Activity() {
         }
         root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
-        val icons = listOf(R.drawable.ic_home, R.drawable.ic_playlist, R.drawable.ic_vocab, R.drawable.ic_stats, R.drawable.ic_settings)
+        val icons = listOf(R.drawable.ic_nav_home, R.drawable.ic_nav_playlist, R.drawable.ic_nav_vocab, R.drawable.ic_nav_stats, R.drawable.ic_nav_settings)
         root.addView(row(*icons.mapIndexed { i, res ->
             column().apply {
                 contentDescription = listOf("Home", "Playlist", "Vocabulary", "Stats", "Settings")[i]
                 gravity = Gravity.CENTER_HORIZONTAL
-                addView(icon(res, if (i == tab) green else muted), LinearLayout.LayoutParams(dp(22), dp(22)).apply {
-                    topMargin = dp(16); bottomMargin = dp(16)
-                })
-                addView(View(context).apply { setBackgroundColor(if (i == tab) green else Color.TRANSPARENT) },
-                    LinearLayout.LayoutParams(-1, dp(3)))
+                // bold icon; the active tab sits on a soft green pill
+                addView(icon(res, if (i == tab) green else muted).apply {
+                    background = ripple(round(if (i == tab) soft else Color.TRANSPARENT, 16), 16)
+                    setPadding(dp(16), dp(4), dp(16), dp(4))
+                }, LinearLayout.LayoutParams(dp(56), dp(32)).apply { topMargin = dp(12); bottomMargin = dp(12) })
                 setOnClickListener { if (i == 1 && tab == 1) openList = null; if (i == 0) homeView = 0; tab = i; browse() }
             }
         }.toTypedArray()))

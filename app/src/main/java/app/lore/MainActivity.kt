@@ -25,6 +25,8 @@ import org.json.JSONObject
 
 class Doc(val id: String, val name: String, val dir: Boolean)
 class Line(val start: Int, val end: Int, val text: String)
+class Chapter(val title: String, val list: Boolean, val paras: List<String>)     // list: a glossary, one entry per line
+class Book(val title: String, val chapters: List<Chapter>) { var at = 0 }        // at: the chapter on screen
 
 class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("lore", MODE_PRIVATE) }
@@ -77,6 +79,8 @@ class MainActivity : Activity() {
     private var key = ""                                        // lesson path inside the chosen folder
     private var lines = listOf<Line>()
     private var current = -1
+    private var book: Book? = null                              // the open lesson is a book with chapters
+    private val inLesson get() = player != null || book != null
     private var speed: Float
         get() = Playback.speed
         set(v) { Playback.speed = v }
@@ -202,8 +206,8 @@ class MainActivity : Activity() {
     }
 
     private fun detach() {
-        tip?.dismiss(); tip = null; readerDetach()
-        savePosition(); handler.removeCallbacks(tick)
+        tip?.dismiss(); tip = null
+        savePosition(); readerDetach(); handler.removeCallbacks(tick)
         Playback.stepLine = null
         player?.setOnCompletionListener { Playback.release() }
         playIcon = null; seekBar = null; queueLabel = null
@@ -219,11 +223,11 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (opening) { opening = false; openToken++; browse() }      // cancel a lesson that is still opening
+        if (opening) { opening = false; openToken++; hideOpening(); browse() }      // cancel a lesson that is still opening
         else if (reader != null && rSettings?.visibility == View.VISIBLE) rHideAll()
         else if (reviewing) leaveReview()
         else if (selLine >= 0) closeTip()
-        else if (player != null) { close(); browse() }
+        else if (inLesson) { close(); browse() }
         else if (tab == 1 && openList != null) { openList = null; browse() }
         else if (tab == 0 && homeView != 0) { homeView = 0; browse() }
         else if (tab != 0) { tab = 0; browse() }
@@ -240,7 +244,7 @@ class MainActivity : Activity() {
         browse()
     }
 
-    // Folder listings come from the storage provider and can take 100+ ms each. They are kept for 30 s, so
+    // Folder listings come from the storage provider and can take 100+ ms each. They are kept for 5 minutes, so
     // opening a lesson right after its folder was shown does not list the folders again.
     // The cache is emptied when a watched folder changes and whenever the app comes back to the front.
     private val kidsCache = java.util.concurrent.ConcurrentHashMap<String, Pair<Long, List<Doc>>>()
@@ -248,12 +252,12 @@ class MainActivity : Activity() {
     private val watched = HashSet<String>()
     private val folderObserver = object : android.database.ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
-            kidsCache.clear(); audioNames.clear()
+            kidsCache.clear(); infos.clear(); openedBooks.clear()
             handler.removeCallbacks(folderRefresh)
             handler.postDelayed(folderRefresh, 700)             // several changes at once (a copy of many files) give one refresh
         }
     }
-    private val folderRefresh = Runnable { if (listsFolders() && player == null && !reviewing && !opening && !pendingStart) browse() }
+    private val folderRefresh = Runnable { if (listsFolders() && !inLesson && !reviewing && !opening && !pendingStart) browse() }
     private fun listsFolders() = (tab == 0 && homeView == 3) || tab == 1   // the screens that show folder contents
     private fun watch(root: Uri, id: String, key: String) {
         val added = synchronized(watched) { watched.add(key) }
@@ -264,7 +268,7 @@ class MainActivity : Activity() {
     private val digits = Regex("\\d+")
     private fun children(id: String, root: Uri = tree!!): List<Doc> {
         val ck = "$root|$id"
-        kidsCache[ck]?.let { if (System.currentTimeMillis() - it.first < 10000) return it.second }
+        kidsCache[ck]?.let { if (System.currentTimeMillis() - it.first < 300_000) return it.second }
         val out = mutableListOf<Doc>()
         var ok = true
         val cols = arrayOf(DC.Document.COLUMN_DOCUMENT_ID, DC.Document.COLUMN_DISPLAY_NAME, DC.Document.COLUMN_MIME_TYPE)
@@ -379,7 +383,7 @@ class MainActivity : Activity() {
             box.addView(label(title, 15f, green).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(16), 0, dp(4)) })
             box.addView(label(text, 14f, ink))
         }
-        part("Lessons", "Choose your lessons folder. A lesson is an MP3 with its text (SRT, VTT, TXT or JSON). Library lists every lesson in one place. Home shows today's listening and what you have in progress, and My History keeps the finished ones.")
+        part("Lessons", "Choose your lessons folder. A lesson is an MP3 with its text (SRT, VTT, TXT or JSON). A JSON book with chapters works with or without audio. Library lists every lesson in one place. Home shows today's listening and what you have in progress, and My History keeps the finished ones.")
         part("Listening and reading", "Play, pause, skip 10 seconds and change the speed. With timed text (SRT or VTT) the text follows the audio and you can repeat a line. Audio keeps playing with the screen off.")
         part("Words", "Tap a word to see its meaning and save it with a level from 1 (new) to 5 (known), or ignore it. Saved words are highlighted in your lessons.")
         part("Vocabulary and flashcards", "Filter your words by one or more levels and review them in rounds of up to 10 cards. Good moves a word up one level (levels 1 to 4); Again brings it back.")
@@ -432,7 +436,7 @@ class MainActivity : Activity() {
     }
 
     private fun forget(k: String, name: String) {
-        AlertDialog.Builder(this).setTitle("Remove “${name.dropLast(4)}”?")
+        AlertDialog.Builder(this).setTitle("Remove “${stemOf(name)}”?")
             .setMessage("It leaves Continue Studying and My History. Your progress stays saved.")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Remove") { _, _ ->
@@ -443,7 +447,7 @@ class MainActivity : Activity() {
 
     private fun studyCard(into: LinearLayout, k: String, e: JSONObject) {
         val queued = e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists"
-        lessonCard(into, k, e.getString("name"), e.optBoolean("plain"), { forget(k, e.getString("name")) }) { openSaved(e, queued) }
+        lessonCard(into, k, e.getString("name"), e.optBoolean("plain"), { forget(k, e.getString("name")) }, e.optString("title")) { openSaved(e, queued) }
     }
 
     private fun divider(into: LinearLayout) = into.addView(View(this).apply { setBackgroundColor(edge) },
@@ -477,6 +481,7 @@ class MainActivity : Activity() {
     private var levels = setOf<Int>()                           // vocabulary levels picked, empty = all
     private var fromPlaylist = false
 
+    private fun stemOf(name: String) = name.substringBeforeLast('.')
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun round(color: Int, radius: Int = 14) = GradientDrawable().apply { setColor(color); cornerRadius = dp(radius).toFloat() }
     private fun label(t: String, size: Float, color: Int) = TextView(this).apply { text = t; textSize = size; setTextColor(color) }
@@ -520,14 +525,14 @@ class MainActivity : Activity() {
         into.addView(c, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
     }
 
-    private fun lessonCard(into: LinearLayout, k: String, name: String, plain: Boolean, hold: () -> Unit, tap: () -> Unit) {
+    private fun lessonCard(into: LinearLayout, k: String, name: String, plain: Boolean, hold: () -> Unit, title: String = "", tap: () -> Unit) {
         val pos = posAll().optJSONObject(k)
         val ms = pos?.optInt("ms") ?: 0
         val length = pos?.optInt("dur") ?: 0
         val pct = if (pos?.optBoolean("done") == true) 100 else if (length > 0) (ms * 100L / length).toInt() else 0
         val count = counts()[k] ?: 0
         val course = k.substringBeforeLast('/', "Lesson").substringAfterLast('/')
-        card(into, if (plain) R.drawable.ic_book else R.drawable.ic_mic, name.dropLast(4), "$course · $count words",
+        card(into, if (plain) R.drawable.ic_book else R.drawable.ic_mic, title.ifEmpty { stemOf(name) }, "$course · $count words",
             "", pct, hold, tap = tap)                           // no button: tapping the card opens the lesson
     }
 
@@ -630,11 +635,11 @@ class MainActivity : Activity() {
     private fun syncTerms() {
         val back = resumedOnce                                  // true when the app returns from the background
         resumedOnce = true
-        if (back) { kidsCache.clear(); audioNames.clear() }      // files may have been added meanwhile: list the folders again
+        if (back) { kidsCache.clear(); infos.clear(); openedBooks.clear() }      // files may have been added meanwhile: list the folders again
         val before = stamp
         loadTerms()
-        if (before != stamp) { if (player == null) { if (!reviewing) browse() } else refresh() }
-        else if (back && listsFolders() && player == null && !reviewing && !opening) browse()
+        if (before != stamp) { if (!inLesson) { if (!reviewing) browse() } else refresh() }
+        else if (back && listsFolders() && !inLesson && !reviewing && !opening) browse()
     }
 
     // phrases: blue underline = new, yellow = learning, none = known
@@ -967,10 +972,10 @@ class MainActivity : Activity() {
                 setOnLongClickListener { forget(k0, e0.getString("name")); true }
             }
             hero.addView(label("Pick up where you left off", 12f, Color.parseColor("#A8E6CD")))
-            hero.addView(label(e0.getString("name").dropLast(4), 26f, Color.parseColor("#EEF5F1")).apply {
+            hero.addView(label(e0.optString("title").ifEmpty { stemOf(e0.getString("name")) }, 26f, Color.parseColor("#EEF5F1")).apply {
                 typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(6), 0, dp(4))
             })
-            hero.addView(label("${k0.substringBeforeLast('/', "Lesson").substringAfterLast('/')} · ${progressOf(k0)}% listened", 13f, Color.parseColor("#BFE9D8")).apply { setPadding(0, 0, 0, dp(14)) })
+            hero.addView(label("${k0.substringBeforeLast('/', "Lesson").substringAfterLast('/')} · ${progressOf(k0)}% ${if (e0.getString("name").endsWith(".json", true)) "read" else "listened"}", 13f, Color.parseColor("#BFE9D8")).apply { setPadding(0, 0, 0, dp(14)) })
             hero.addView(bar(progressOf(k0)), LinearLayout.LayoutParams(-1, dp(8)))
             hero.addView(label("Resume", 15f, Color.parseColor("#06231A")).apply {
                 typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER
@@ -997,7 +1002,7 @@ class MainActivity : Activity() {
                         setOnClickListener { openSaved(e, queued) }
                         setOnLongClickListener { forget(k, e.getString("name")); true }
                     }
-                    rowView.addView(label(e.getString("name").dropLast(4), 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(7)) })
+                    rowView.addView(label(e.optString("title").ifEmpty { stemOf(e.getString("name")) }, 15f, ink).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, 0, 0, dp(7)) })
                     rowView.addView(bar(progressOf(k)), LinearLayout.LayoutParams(-1, dp(8)))
                     body.addView(rowView)
                     body.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
@@ -1031,7 +1036,7 @@ class MainActivity : Activity() {
     }
 
     // ---- Library: every lesson from the lessons folder and the playlist folders, merged into one list
-    private class Item(val doc: Doc, val folder: List<Pair<String, String>>, val root: Uri, val plain: Boolean)
+    private class Item(val doc: Doc, val folder: List<Pair<String, String>>, val root: Uri, val plain: Boolean, val title: String = "")
     private var libItems: Pair<String, List<Item>>? = null       // last scan and the folders it came from, shown while rescanning
     private var libList: ListView? = null
     private var libAt = 0                                       // where the list was scrolled to
@@ -1052,8 +1057,18 @@ class MainActivity : Activity() {
             if (depth > 12 || !visited.add("$root|$id")) return
             try {
                 val (audios, texts) = layout(id, root)
-                for (d in audios) if (files.add("${root.authority}|${d.id}"))
-                    out.add(Item(d, folder, root, isPlain(pickText(d, texts, root))))
+                val paired = HashSet<String>()                   // text files that belong to an audio
+                for (d in audios) {
+                    val text = pickText(d, texts, root)
+                    text?.let { paired.add(it.id) }
+                    if (files.add("${root.authority}|${d.id}"))
+                        out.add(Item(d, folder, root, isPlain(text), text?.takeIf { it.name.endsWith(".json", true) }?.let { info(it, root).book } ?: ""))
+                }
+                for (t in texts) {                               // a book needs no audio
+                    if (t.id in paired || !t.name.endsWith(".json", true)) continue
+                    val title = info(t, root).book ?: continue
+                    if (files.add("${root.authority}|${t.id}")) out.add(Item(t, folder, root, true, title))
+                }
                 for (dir in children(id, root).filter { it.dir && plain(it.name) !in reserved }) {
                     // same folder chains as before, so saved progress is found again
                     val chain = if (playlist && depth == 0) listOf(folder[0], dir.id to dir.name) else folder + (dir.id to dir.name)
@@ -1092,7 +1107,7 @@ class MainActivity : Activity() {
             override fun getView(i: Int, old: View?, parent: ViewGroup): View {
                 val box = (old as? LinearLayout)?.apply { removeAllViews() } ?: column()
                 val e = items!![i]
-                lessonCard(box, path(e.folder, e.doc.name), e.doc.name, e.plain, {}) {
+                lessonCard(box, path(e.folder, e.doc.name), e.doc.name, e.plain, {}, e.title) {
                     keepLibraryPlace()
                     tree = e.root; fromPlaylist = false; openLesson(e.doc, e.folder)
                 }
@@ -1114,7 +1129,7 @@ class MainActivity : Activity() {
             runOnUiThread {
                 if (token != libToken || isFinishing) return@runOnUiThread
                 fun same(a: List<Item>, b: List<Item>) = a.size == b.size &&
-                    a.indices.all { a[it].root == b[it].root && a[it].doc.id == b[it].doc.id && a[it].doc.name == b[it].doc.name && a[it].plain == b[it].plain }
+                    a.indices.all { a[it].root == b[it].root && a[it].doc.id == b[it].doc.id && a[it].doc.name == b[it].doc.name && a[it].plain == b[it].plain && a[it].title == b[it].title }
                 libItems = from to found
                 if (items?.let { same(it, found) } != true) { items = found; rows.notifyDataSetChanged(); describe() }
             }
@@ -1159,25 +1174,43 @@ class MainActivity : Activity() {
         return Pre(audio.id, folderId, lay, textName, raw, player)
     }
 
+    // While a lesson opens, an invisible cover over the current screen swallows taps. Only if opening takes more
+    // than 0.3 s does the cover turn into the loading screen.
+    private var openingCover: View? = null
+    private var openingReveal: Runnable? = null
+
     private fun showOpening(name: String) {
-        val root = column().apply { gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0) }
-        root.addView(ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(green) }, LinearLayout.LayoutParams(dp(44), dp(44)))
-        root.addView(label(name, 16f, ink).apply { gravity = Gravity.CENTER; setPadding(0, dp(18), 0, 0) })
-        paint(root)
-        setContentView(root)
+        hideOpening()
+        val cover = column().apply { gravity = Gravity.CENTER; setPadding(dp(32), 0, dp(32), 0); isClickable = true }
+        (window.decorView as ViewGroup).addView(cover, ViewGroup.LayoutParams(-1, -1))
+        openingCover = cover
+        openingReveal = Runnable {
+            cover.setBackgroundColor(page)
+            cover.addView(ProgressBar(this).apply { indeterminateTintList = ColorStateList.valueOf(green) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+            cover.addView(label(name, 16f, ink).apply { gravity = Gravity.CENTER; setPadding(0, dp(18), 0, 0) })
+        }.also { handler.postDelayed(it, 300) }
+    }
+
+    private fun hideOpening() {
+        openingReveal?.let { handler.removeCallbacks(it) }
+        openingReveal = null
+        openingCover?.let { (it.parent as? ViewGroup)?.removeView(it) }
+        openingCover = null
     }
 
     private fun openLesson(audio: Doc, folder: List<Pair<String, String>>) {
         if (opening) return                                      // a second tap while one is opening does nothing
+        if (audio.name.endsWith(".json", true)) { openBook(audio, folder); return }   // a book without audio
         val root = tree ?: return
         opening = true
         val token = ++openToken
-        showOpening(audio.name.dropLast(4))
+        showOpening(stemOf(audio.name))
         Thread {
             val ready = prefetch(audio, folder, root)
             runOnUiThread {
                 if (token != openToken || isFinishing || isDestroyed) { ready.player?.release(); return@runOnUiThread }
                 opening = false
+                hideOpening()
                 tree = root
                 pre = ready
                 lesson(audio, folder)
@@ -1186,9 +1219,154 @@ class MainActivity : Activity() {
         }.start()
     }
 
+    // ---- books: a JSON file with "sections", each with a title and its paragraphs. Shown one chapter at a time.
+    private fun parseBook(raw: String): Book? = try {
+        val o = JSONObject(raw.removePrefix("\uFEFF"))
+        val sections = o.getJSONArray("sections")
+        val space = Regex("\\s+")
+        val dash = Regex("\\s[-–—]|[–—]\\s")
+        val chapters = (0 until sections.length()).mapNotNull { i ->
+            val c = sections.getJSONObject(i)
+            val list = c.optBoolean("list")
+            val from = c.getJSONArray("paras")
+            val paras = mutableListOf<String>()
+            for (j in 0 until from.length()) {
+                val t = from.getString(j).replace(space, " ").trim()
+                if (t.isEmpty()) continue
+                // in a glossary, a line with no dash is the rest of the entry above it
+                if (list && paras.isNotEmpty() && !dash.containsMatchIn(t)) paras[paras.lastIndex] = paras.last() + " " + t
+                else paras.add(t)
+            }
+            if (paras.isEmpty()) null else Chapter(c.optString("title").ifBlank { "Chapter ${i + 1}" }, list, paras)
+        }
+        if (chapters.isEmpty()) null else Book(o.optString("title"), chapters)
+    } catch (e: org.json.JSONException) { null }
+
+    // puts the chapter in front as the lesson's text
+    private fun loadChapter(b: Book, n: Int) {
+        b.at = n.coerceIn(0, b.chapters.lastIndex)
+        lines = b.chapters[b.at].paras.map { Line(-1, Int.MAX_VALUE, it) }
+    }
+
+    // the chapter and place where this book was left
+    private fun resumeBook(b: Book): Int {
+        val pos = prefs.obj("pos").optJSONObject(key)
+        loadChapter(b, pos?.optInt("chapter") ?: 0)
+        return pos?.optInt("offset", -1) ?: -1
+    }
+
+    // the last few books opened, ready to show again. Emptied whenever the folder caches are.
+    private val openedBooks = object : LinkedHashMap<String, Book>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Book>?) = size > 5
+    }
+
+    private fun openBook(doc: Doc, folder: List<Pair<String, String>>) {
+        val root = tree ?: return
+        val ck = "$root|${doc.id}"
+        openedBooks[ck]?.let { showBook(it, doc, folder, root); return }
+        opening = true
+        val token = ++openToken
+        showOpening(stemOf(doc.name))
+        Thread {
+            val found = try { parseBook(contentResolver.openInputStream(uri(doc, root))!!.bufferedReader().use { it.readText() }) } catch (e: Throwable) { null }
+            runOnUiThread {
+                if (token != openToken || isFinishing || isDestroyed) return@runOnUiThread
+                opening = false
+                hideOpening()
+                if (found == null) { tree = root; toast("Can't open this book."); browse(); return@runOnUiThread }
+                openedBooks[ck] = found
+                showBook(found, doc, folder, root)
+            }
+        }.start()
+    }
+
+    private fun showBook(found: Book, doc: Doc, folder: List<Pair<String, String>>, root: Uri) {
+        close()
+        tree = root
+        book = found
+        plainText = true
+        key = path(folder, doc.name)
+        put("last", "item", entry(doc, folder))
+        remember(doc, folder)
+        current = -1
+        val offset = resumeBook(found)
+        val stem = found.title.ifEmpty { stemOf(doc.name) }
+        readerText(found.chapters[found.at].title, stem)
+        readerScreen(stem, anchor = offset)
+        savePosition()
+    }
+
+    private fun goChapter(n: Int, atEnd: Boolean = false) {
+        val b = book ?: return
+        val r = reader ?: return
+        if (n !in b.chapters.indices || n == b.at) return
+        val forward = n > b.at
+        clearSelection(); rHideAll()
+        loadChapter(b, n)
+        readerText(b.chapters[n].title, b.title.ifEmpty { rStem })
+        r.anchorOff = if (atEnd) rText.length - 1 else 0        // sliding back through pages lands on the last one
+        r.setContent(rText, rParas)
+        rMarksFor = null
+        readerSync()
+        r.animate().cancel()
+        r.translationX = (if (forward) 1 else -1) * r.width * 0.35f   // a short way in, so the text shows at once
+        r.post {                                                // runs after the new chapter is laid out
+            r.animate().translationX(0f).setDuration(120).setInterpolator(DecelerateInterpolator()).start()
+            handler.post { if (reader === r) savePosition() }
+        }
+    }
+
+    private fun chapterList() {
+        val b = book ?: return
+        AlertDialog.Builder(this).setTitle("Chapters")
+            .setSingleChoiceItems(b.chapters.map { it.title }.toTypedArray(), b.at) { d, i -> d.dismiss(); goChapter(i) }
+            .setNegativeButton("Cancel", null).show()
+    }
+
+    // shown the first time a book is opened: how to move between chapters
+    private fun bookGuide(root: FrameLayout) {
+        val box = column().apply {
+            gravity = Gravity.CENTER; setPadding(dp(32), dp(32), dp(32), dp(32))
+            setBackgroundColor(0xE6000000.toInt()); isClickable = true
+        }
+        fun line(text: String, size: Float, top: Int) = box.addView(label(text, size, Color.WHITE).apply { gravity = Gravity.CENTER },
+            LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+        line("←  →", 48f, 0)
+        line("Slide to turn pages", 22f, 8)
+        line("Slide left past the last page for the next chapter, or right past the first page for the previous one.", 15f, 12)
+        box.addView(icon(R.drawable.ic_menu, Color.WHITE), LinearLayout.LayoutParams(dp(26), dp(26)).apply { topMargin = dp(28) })
+        line("The menu at the top lists all chapters.", 15f, 10)
+        box.addView(label("Got it", 16f, Color.BLACK).apply {
+            typeface = Typeface.DEFAULT_BOLD; gravity = Gravity.CENTER; background = round(Color.WHITE, 24)
+            setOnClickListener { prefs.edit().putBoolean("bookGuide", true).apply(); root.removeView(box) }
+        }, LinearLayout.LayoutParams(dp(160), dp(48)).apply { topMargin = dp(32) })
+        root.addView(box, FrameLayout.LayoutParams(-1, -1))
+    }
+
+    // reading progress: how far through the story (the glossary does not count), kept in the same place as audio positions
+    private fun saveBook(b: Book) {
+        val offset = reader?.anchor() ?: return
+        val old = prefs.obj("pos").optJSONObject(key)
+        val story = b.chapters.map { c -> if (c.list) 0 else c.paras.sumOf { it.length } }
+        val here = b.chapters[b.at]
+        var permille = old?.optInt("ms") ?: 0
+        if (!here.list) permille = ((story.take(b.at).sum() + minOf(offset, story[b.at])) * 1000L / maxOf(1, story.sum())).toInt()
+        val done = old?.optBoolean("done") == true
+        put("pos", key, JSONObject().put("chapter", b.at).put("offset", offset).put("ms", maxOf(1, permille)).put("dur", 1000)
+            .put("done", done).put("at", System.currentTimeMillis()))
+    }
+
+    // the end of the last story chapter was reached
+    private fun bookFinished() {
+        val pos = prefs.obj("pos").optJSONObject(key) ?: return
+        if (pos.optBoolean("done")) return
+        put("pos", key, pos.put("done", true))
+        markDone()
+    }
+
     private fun path(folder: List<Pair<String, String>>, name: String) = (folder.drop(1).map { it.second } + name).joinToString("/")
     private fun entry(d: Doc, folder: List<Pair<String, String>>) = JSONObject().put("id", d.id).put("name", d.name)
-        .put("tree", tree.toString()).put("plain", plainText)
+        .put("tree", tree.toString()).put("plain", plainText).put("title", book?.title ?: "")
         .put("folder", JSONArray(folder.map { JSONArray(listOf(it.first, it.second)) })).put("at", System.currentTimeMillis())
 
     private fun openSaved(e: JSONObject, queued: Boolean, adopt: Boolean = false) {
@@ -1685,19 +1863,21 @@ class MainActivity : Activity() {
         val order = listOf("srt", "vtt", "txt", "json")
         return texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
             .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
-            ?: texts.firstOrNull { it.name.endsWith(".json", true) && plain(namedAudio(it, root)) == plain(audio.name) }
+            ?: texts.firstOrNull { it.name.endsWith(".json", true) && plain(info(it, root).audio) == plain(audio.name) }
     }
 
-    // the audio file a JSON lesson asks for in its "audio" field (its name only), or "". Each file is read once.
-    private val audioNames = java.util.concurrent.ConcurrentHashMap<String, String>()
-    private fun namedAudio(text: Doc, root: Uri): String {
+    // what a JSON file says about itself: the audio it asks for (file name only, or ""), and its title if it is a book.
+    // Each file is read once.
+    private class Info(val audio: String, val book: String?)
+    private val infos = java.util.concurrent.ConcurrentHashMap<String, Info>()
+    private fun info(text: Doc, root: Uri): Info {
         val ck = "$root|${text.id}"
-        audioNames[ck]?.let { return it }
+        infos[ck]?.let { return it }
         return try {
             val raw = contentResolver.openInputStream(uri(text, root))!!.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
-            val name = try { JSONObject(raw).optString("audio").substringAfterLast('/') } catch (e: org.json.JSONException) { "" }
-            name.also { audioNames[ck] = it }
-        } catch (e: Exception) { "" }                           // unreadable for now: try again next time
+            val audio = try { JSONObject(raw).optString("audio").substringAfterLast('/') } catch (e: org.json.JSONException) { "" }
+            Info(audio, parseBook(raw)?.let { it.title.ifEmpty { stemOf(text.name) } }).also { infos[ck] = it }
+        } catch (e: Exception) { Info("", null) }               // unreadable for now: try again next time
     }
     private fun isPlain(text: Doc?) = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
 
@@ -1715,10 +1895,14 @@ class MainActivity : Activity() {
         val text = pickText(audio, texts)
         plainText = isPlain(text)
         if (text == null) toast("No text file found for “$stem” (checked ${texts.size} files)")
+        var found: Book? = null
         try {
             lines = text?.let { d ->
                 val raw = ready?.raw?.takeIf { ready?.textName == d.name } ?: contentResolver.openInputStream(uri(d))!!.bufferedReader().use { it.readText() }
-                if (d.name.endsWith(".json", true)) parseJson(raw).also { if (it.isEmpty()) toast("No text found in “${d.name}”") } else parse(raw)
+                if (d.name.endsWith(".json", true)) {
+                    found = parseBook(raw)
+                    if (found != null) emptyList() else parseJson(raw).also { if (it.isEmpty()) toast("No text found in “${d.name}”") }
+                } else parse(raw)
             } ?: emptyList()
             key = path(folder, audio.name)
             val p = if (adopt) Playback.player!! else (ready?.player?.takeIf { !viaQueue })
@@ -1738,9 +1922,16 @@ class MainActivity : Activity() {
             Playback.stepLine = { d -> step(d) }
             Playback.service?.update()
         } catch (e: Exception) { close(!viaQueue); toast("Can't open this lesson: ${e.message}"); return false }
+        book = found
+        val offset = found?.let { resumeBook(it) } ?: -1
         put("last", "item", entry(audio, folder))
         remember(audio, folder)
         current = -1
+        found?.let { b ->
+            readerText(b.chapters[b.at].title, b.title.ifEmpty { stem })
+            readerScreen(b.title.ifEmpty { stem }, anchor = offset)
+            handler.post(tick); return true
+        }
         if (theme == 3) { readerText(stem, baseSubtitle); readerScreen(stem); handler.post(tick); return true }
         val root = column()
         root.addView(row(TextView(this).apply { this.text = stem; textSize = 16f; setTextColor(ink); setPadding(32, 24, 32, 8) }))
@@ -2137,7 +2328,7 @@ class MainActivity : Activity() {
                 sb.append(lines[idx].text.replace('\n', ' '))
                 lEnd[idx] = sb.length
             }
-            paras.add(Para(a, sb.length, if (gi == 0) 2 else 3))
+            paras.add(Para(a, sb.length, if (gi == 0 || book?.let { it.chapters[it.at].list } == true) 2 else 3))
         }
         rText = sb.toString(); rParas = paras
         val ws = ArrayList<Int>(); val we = ArrayList<Int>(); val wl = ArrayList<Int>(); val wk = ArrayList<Int>()
@@ -2155,6 +2346,7 @@ class MainActivity : Activity() {
         val dot = 0xFF4DA6E8.toInt()
         val alpha = intArrayOf(0x99, 0x73, 0x52, 0x33)
         val out = ArrayList<Mark>()
+        if (book?.let { it.chapters[it.at].list } == true) return out    // no "new word" dots all over a glossary
         for (i in lines.indices) {
             if (lStart[i] < 0) continue
             val text = lines[i].text.replace('\n', ' ')
@@ -2401,7 +2593,7 @@ class MainActivity : Activity() {
         box.addView(rRow(t, "Size", rSlider(t, 16, 32, prefs.getInt("rSize", 21)) { prefs.edit().putInt("rSize", it).apply(); soon() }))
         box.addView(rRow(t, "Spacing", rSlider(t, 25, 40, Math.round(prefs.getFloat("rLh", 1.55f) * 20f)) { prefs.edit().putFloat("rLh", it / 20f).apply(); soon() }))
         box.addView(rRow(t, "Margins", rSlider(t, 6, 22, prefs.getInt("rMargin", 26) / 2) { prefs.edit().putInt("rMargin", it * 2).apply(); soon() }))
-        box.addView(rRow(t, "Layout", rSeg(t, listOf("Paged", "Scroll"), { if (prefs.getBoolean("rPaged", false)) 0 else 1 }) { prefs.edit().putBoolean("rPaged", it == 0).apply(); rApply() }))
+        if (book == null) box.addView(rRow(t, "Layout", rSeg(t, listOf("Paged", "Scroll"), { if (prefs.getBoolean("rPaged", false)) 0 else 1 }) { prefs.edit().putBoolean("rPaged", it == 0).apply(); rApply() }))
         box.addView(rRow(t, "Justify", rToggle(t, prefs.getBoolean("rJustify", true)) { prefs.edit().putBoolean("rJustify", it).apply(); rApply() }, false))
         box.addView(rRow(t, "Follow audio", rToggle(t, prefs.getBoolean("rFollow", true)) { prefs.edit().putBoolean("rFollow", it).apply() }, false))
         return box
@@ -2412,7 +2604,7 @@ class MainActivity : Activity() {
         val r = reader ?: return
         val m = dp(prefs.getInt("rMargin", 26))
         r.style(rFace(false), rFace(true), sp(prefs.getInt("rSize", 21)), prefs.getFloat("rLh", 1.55f), m.toFloat(),
-            prefs.getBoolean("rJustify", true), prefs.getBoolean("rPaged", false), t.ink, t.mut, t.hl)
+            prefs.getBoolean("rJustify", true), book != null || prefs.getBoolean("rPaged", false), t.ink, t.mut, t.hl)
         rPg?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.leftMargin = m; v.layoutParams = it } }
         rPc?.let { v -> (v.layoutParams as FrameLayout.LayoutParams).let { it.rightMargin = m; v.layoutParams = it } }
     }
@@ -2484,8 +2676,14 @@ class MainActivity : Activity() {
         val top = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL; setPadding(dp(8), 0, dp(8), 0); setBackgroundColor(t.bg)
             addView(back, LinearLayout.LayoutParams(dp(42), dp(42)))
+            if (book != null) addView(View(this@MainActivity), LinearLayout.LayoutParams(dp(42), dp(42)))
             addView(title, LinearLayout.LayoutParams(0, -2, 1f))
             addView(aa, LinearLayout.LayoutParams(dp(42), dp(42)))
+            if (book != null) addView(FrameLayout(this@MainActivity).apply {
+                contentDescription = "Chapters"
+                addView(icon(R.drawable.ic_menu, t.ink), FrameLayout.LayoutParams(dp(20), dp(20), Gravity.CENTER))
+                setOnClickListener { chapterList() }
+            }, LinearLayout.LayoutParams(dp(42), dp(42)))
         }
         col.addView(top, LinearLayout.LayoutParams(-1, dp(50)))
         val chrome = mutableListOf<View>(top)
@@ -2499,6 +2697,7 @@ class MainActivity : Activity() {
         val rv = ReaderView(this)
         reader = rv
         rv.anchorOff = anchor.coerceAtLeast(0)
+        rv.quick = book != null
         rv.setContent(rText, rParas)
         val sv = ScrollView(this).apply { isVerticalScrollBarEnabled = false; overScrollMode = View.OVER_SCROLL_NEVER }
         sv.addView(rv, FrameLayout.LayoutParams(-1, -2))
@@ -2527,14 +2726,19 @@ class MainActivity : Activity() {
         foot.addView(pg, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.START))
         foot.addView(pc, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER_VERTICAL or Gravity.END))
         rPg = pg; rPc = pc
-        rv.onProgress = { f, text -> pg.text = text; pc.text = "${Math.round(f * 100)}%"; bar.animate().scaleX(f).setDuration(250).start() }
+        rv.onProgress = { f, text ->
+            pg.text = book?.let { "Chapter ${it.at + 1}/${it.chapters.size} · $text" } ?: text; pc.text = "${Math.round(f * 100)}%"; bar.animate().scaleX(f).setDuration(250).start()
+            book?.let { b -> if (player == null && b.at == b.chapters.indexOfLast { !it.list } && (f >= 0.99f || text == "Page 1 of 1")) bookFinished() }
+        }
         col.addView(foot, LinearLayout.LayoutParams(-1, dp(30)))
 
         // player: seek bar and the usual controls
         val bottom = column().apply { setBackgroundColor(t.bg) }
         bottom.addView(View(this).apply { setBackgroundColor(t.edge) }, LinearLayout.LayoutParams(-1, dp(1)))
-        addSeekBar(bottom, t.ac, t.edge)
-        bottom.addView(controls(t.ac, t.mut, true))
+        if (player != null) {
+            addSeekBar(bottom, t.ac, t.edge)
+            bottom.addView(controls(t.ac, t.mut, true))
+        }
         rPlayer = bottom; chrome.add(bottom)
         col.addView(bottom)
         rChrome = chrome; rBare = false
@@ -2558,6 +2762,8 @@ class MainActivity : Activity() {
         rv.onWordTap = { off -> readerWord(off) }
         rv.onBlank = { if (selLine >= 0) { closeTip(); true } else if (rSettings?.visibility == View.VISIBLE) { rHideAll(); true } else false }
         rv.onCenter = { rToggleChrome() }
+        rv.onSlide = { if (selLine >= 0) closeTip(); rHideAll() }
+        rv.onEdge = { d -> book?.let { goChapter(it.at + d, d < 0 && rv.paged) } }
         rv.onHold = { off -> readerHold(off) }
 
         window.statusBarColor = t.bg
@@ -2569,7 +2775,8 @@ class MainActivity : Activity() {
         readerSync()
         readerCurrent(current, anchor < 0)
         if (settingsOpen) { settingsSheet.visibility = View.VISIBLE; scrim.visibility = View.VISIBLE; scrim.alpha = 1f; scrim.isClickable = true }
-        if (prefs.getBoolean("rPaged", false) && !prefs.getBoolean("rHint", false)) {   // the page-turn hint only makes sense in Paged layout
+        if (book != null && !prefs.getBoolean("bookGuide", false)) bookGuide(root)
+        else if (prefs.getBoolean("rPaged", false) && !prefs.getBoolean("rHint", false)) {   // the page-turn hint only makes sense in Paged layout
             prefs.edit().putBoolean("rHint", true).apply()
             handler.postDelayed({ rHint("Tap the right edge to turn the page") }, 600)
         }
@@ -2611,7 +2818,7 @@ class MainActivity : Activity() {
                     .put("lesson", old?.optString("lesson") ?: key).put("at", System.currentTimeMillis()))
                 saved = merged()
                 refresh()
-                if (player == null) browse()
+                if (!inLesson) browse()
                 dialog.dismiss()
                 toast("Saved “$w” at level $n")
             }.apply { setPadding(0, 0, 0, 0); setBackgroundColor(solid(n)); setTextColor(if (n <= 2) Color.BLACK else ink) })
@@ -2622,7 +2829,7 @@ class MainActivity : Activity() {
                 .put("at", System.currentTimeMillis()))
             saved = merged()
             refresh()
-            if (player == null) browse()
+            if (!inLesson) browse()
             dialog.dismiss()
         })
         body.addView(TextView(this).apply { text = listOf(portuguese(w), meaning).filter { it.isNotEmpty() }.joinToString("\n\n"); textSize = 16f; setPadding(0, 24, 0, 0) })
@@ -2781,14 +2988,18 @@ class MainActivity : Activity() {
 
     private fun savePosition() {
         flushStats()
+        val b = book
+        if (player == null) { if (b != null) saveBook(b); return }
         try {
             player?.let { val done = it.currentPosition > it.duration - 2000
-                put("pos", key, JSONObject().put("ms", if (done) 0 else it.currentPosition).put("dur", it.duration).put("done", done).put("at", System.currentTimeMillis())) }
+                put("pos", key, JSONObject().put("ms", if (done) 0 else it.currentPosition).put("dur", it.duration).put("done", done).put("at", System.currentTimeMillis())
+                    .apply { if (b != null) { put("chapter", b.at); reader?.let { r -> put("offset", r.anchor()) } } }) }
         } catch (e: IllegalStateException) { }                  // the player was already released
     }
     // end = false: only the player goes (another lesson is about to open); true: the lesson is over, service and notification too
     private fun close(end: Boolean = true) {
-        tip?.dismiss(); tip = null; selLine = -1; readerDetach(); savePosition(); handler.removeCallbacks(tick)
+        tip?.dismiss(); tip = null; selLine = -1; savePosition(); readerDetach(); handler.removeCallbacks(tick)
+        book = null
         if (end) Playback.release() else Playback.drop()
         playIcon = null; seekBar = null; queueLabel = null
         window.decorView.keepScreenOn = false

@@ -66,9 +66,12 @@ class ReaderView(context: Context) : View(context) {
     private val selColor = Color.parseColor("#1976D2")      // same blue as the other themes' selected words
 
     var scroller: ScrollView? = null
+    var quick = false                                       // faster line breaking, for books
     var onWordTap: (Int) -> Boolean = { false }
     var onBlank: () -> Boolean = { false }
     var onCenter: () -> Unit = {}
+    var onSlide: () -> Unit = {}                            // a sideways slide started something: close what is open
+    var onEdge: (Int) -> Unit = {}                          // moved past the first (-1) or last (+1) page
     var onHold: (Int) -> Unit = {}
     var onProgress: (Float, String) -> Unit = { _, _ -> }
 
@@ -121,6 +124,7 @@ class ReaderView(context: Context) : View(context) {
     fun setContent(text: String, paras: List<Para>) {
         this.text = text; this.paras = paras
         dirty = true; built = false
+        scroller?.scrollTo(0, 0)
         requestLayout(); invalidate()
     }
 
@@ -174,7 +178,7 @@ class ReaderView(context: Context) : View(context) {
             val sub = SpannableString(text.substring(p.start, p.end))
             if (indent > 0f) sub.setSpan(LeadingMarginSpan.Standard(indent.toInt(), 0), 0, sub.length, Spanned.SPAN_PARAGRAPH)
             val sl = StaticLayout.Builder.obtain(sub, 0, sub.length, paint, cw.toInt())
-                .setBreakStrategy(Layout.BREAK_STRATEGY_HIGH_QUALITY)
+                .setBreakStrategy(if (quick) Layout.BREAK_STRATEGY_SIMPLE else Layout.BREAK_STRATEGY_HIGH_QUALITY)
                 .setHyphenationFrequency(if (p.kind >= 2) Layout.HYPHENATION_FREQUENCY_NORMAL else Layout.HYPHENATION_FREQUENCY_NONE)
                 .setIncludePad(false).build()
             val asc = paint.ascent()
@@ -284,7 +288,9 @@ class ReaderView(context: Context) : View(context) {
         }
     }
 
-    fun turn(delta: Int) = goTo(page + delta, false)
+    fun turn(delta: Int) {
+        if (paged && page + delta in 0 until pc) goTo(page + delta, false) else onEdge(delta)
+    }
 
     fun goTo(n: Int, instant: Boolean) {
         if (!built) return
@@ -297,7 +303,7 @@ class ReaderView(context: Context) : View(context) {
         page = t
         animating = true; animF = 0f
         anim = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 280
+            duration = 140
             interpolator = DecelerateInterpolator()
             addUpdateListener { animF = it.animatedValue as Float; invalidate() }
             addListener(object : AnimatorListenerAdapter() {
@@ -320,19 +326,34 @@ class ReaderView(context: Context) : View(context) {
         }
     }
 
-    fun scrolled() { if (!paged) report() }
+    // Scroll layout draws only the lines near the screen (a screen above and below), not the whole chapter.
+    // This is the part drawn last; it is drawn again when the screen gets close to its edge.
+    private var drawnTop = 0
+    private var drawnBottom = 0
+
+    fun scrolled() {
+        if (paged) return
+        val sv = scroller ?: return
+        val near = sv.height / 4
+        if ((drawnTop > 0 && sv.scrollY - near < drawnTop) || (drawnBottom < contentH && sv.scrollY + sv.height + near > drawnBottom)) invalidate()
+        report()
+    }
 
     // ---- drawing
     override fun onDraw(c: Canvas) {
         if (!built || lines.isEmpty()) return
         if (!paged) {
-            val clip = c.clipBounds
+            val screen = scroller?.height?.takeIf { it > 0 } ?: vh
+            val y = scroller?.scrollY ?: 0
+            drawnTop = maxOf(0, y - screen)
+            drawnBottom = y + 2 * screen
             c.save()
             c.translate(margin, topPad)
-            for (i in lines.indices) {
-                val ln = lines[i]
-                if (ln.top + ln.h + topPad < clip.top) continue
-                if (ln.top + topPad > clip.bottom) break
+            var lo = 0                                          // first line that reaches into that part
+            var hi = lines.size
+            while (lo < hi) { val m = (lo + hi) ushr 1; if (lines[m].top + lines[m].h + topPad < drawnTop) lo = m + 1 else hi = m }
+            for (i in lo until lines.size) {
+                if (lines[i].top + topPad > drawnBottom) break
                 drawLine(c, i)
             }
             c.restore()
@@ -411,10 +432,16 @@ class ReaderView(context: Context) : View(context) {
             fill.color = m.color
             if (m.kind == 1) {
                 // dotted underline: a new word
-                fill.style = Paint.Style.FILL
                 val y = ln.base + dp(2.2f)
-                var x = x0 + dp(0.75f)
-                while (x < x1) { c.drawCircle(x, y, dp(0.75f), fill); x += dp(2.6f) }
+                val first = x0 + dp(0.75f)
+                val count = Math.ceil(((x1 - first) / dp(2.6f)).toDouble()).toInt().coerceAtLeast(0)
+                val points = FloatArray(count * 2) { if (it % 2 == 0) first + it / 2 * dp(2.6f) else y }
+                fill.style = Paint.Style.STROKE
+                fill.strokeWidth = dp(1.5f)
+                fill.strokeCap = Paint.Cap.ROUND
+                c.drawPoints(points, fill)
+                fill.strokeCap = Paint.Cap.BUTT
+                fill.style = Paint.Style.FILL
             } else {
                 // solid underline: a phrase
                 fill.style = Paint.Style.STROKE
@@ -473,5 +500,34 @@ class ReaderView(context: Context) : View(context) {
         }
     })
 
-    override fun onTouchEvent(e: MotionEvent): Boolean = gestures.onTouchEvent(e)
+    private var downX = 0f
+    private var downY = 0f
+    private var sideways = false
+    private var turned = false                              // this slide has already turned the page
+    private val slop = android.view.ViewConfiguration.get(context).scaledTouchSlop
+
+    private fun slide(dx: Float) {
+        turned = true
+        onSlide()
+        turn(if (dx < 0) 1 else -1)                         // slide left: forward, like turning a page
+    }
+
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val dx = e.x - downX
+        val dy = e.y - downY
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> { downX = e.x; downY = e.y; sideways = false; turned = false }
+            // once the finger clearly moves sideways, the scrolling page around this view must not take it over
+            MotionEvent.ACTION_MOVE -> {
+                if (!sideways && Math.abs(dx) > slop && Math.abs(dx) > Math.abs(dy) * 1.2f) {
+                    sideways = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                }
+                if (sideways && !turned && Math.abs(dx) > dp(28f)) slide(dx)
+            }
+            // a short, quick flick counts too
+            MotionEvent.ACTION_UP -> if (sideways && !turned && e.eventTime - e.downTime < 300) slide(dx)
+        }
+        return gestures.onTouchEvent(e)
+    }
 }

@@ -257,7 +257,7 @@ class MainActivity : Activity() {
     private val watched = HashSet<String>()
     private val folderObserver = object : android.database.ContentObserver(Handler(Looper.getMainLooper())) {
         override fun onChange(selfChange: Boolean) {
-            kidsCache.clear()
+            kidsCache.clear(); audioNames.clear()
             handler.removeCallbacks(folderRefresh)
             handler.postDelayed(folderRefresh, 700)             // several changes at once (a copy of many files) give one refresh
         }
@@ -461,7 +461,7 @@ class MainActivity : Activity() {
     }
     private fun ripple(base: android.graphics.drawable.Drawable, radius: Int): android.graphics.drawable.Drawable =
         android.graphics.drawable.RippleDrawable(ColorStateList.valueOf(0x3334D399), base, round(Color.WHITE, radius))
-    private var filter = 0                                      // vocabulary level, 0 = all
+    private var levels = setOf<Int>()                           // vocabulary levels picked, empty = all
     private var fromPlaylist = false
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
@@ -617,7 +617,7 @@ class MainActivity : Activity() {
     private fun syncTerms() {
         val back = resumedOnce                                  // true when the app returns from the background
         resumedOnce = true
-        if (back) kidsCache.clear()                             // files may have been added meanwhile: list the folders again
+        if (back) { kidsCache.clear(); audioNames.clear() }      // files may have been added meanwhile: list the folders again
         val before = stamp
         loadTerms()
         if (before != stamp) { if (player == null) { if (!reviewing) browse() } else refresh() }
@@ -882,7 +882,7 @@ class MainActivity : Activity() {
                 card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "") { goalDialog() }
                 card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + (if (chosenTheme == 3) " · text settings are under Aa in the lesson" else " · JSON and TXT lessons always use Lithium"), "") { themeDialog() }
-                body.addView(label("v32", 12f, muted))
+                body.addView(label("v33", 12f, muted))
             }
         }
         val root = column()
@@ -1033,7 +1033,7 @@ class MainActivity : Activity() {
         Thread {
             val (here, hereTexts) = try { layout(folder.last().first, root) } catch (e: Throwable) { emptyList<Doc>() to emptyList<Doc>() }
             val dirs = try { children(folder.last().first, root).filter { it.dir && plain(it.name) !in reserved } } catch (e: Throwable) { emptyList<Doc>() }
-            val plains = here.associate { it.id to isPlain(pickText(it, hereTexts)) }
+            val plains = here.associate { it.id to isPlain(pickText(it, hereTexts, root)) }
             runOnUiThread {
                 if (token != libToken || isFinishing) return@runOnUiThread
                 body.removeView(wait)
@@ -1072,7 +1072,7 @@ class MainActivity : Activity() {
         var raw: String? = null
         try {
             lay = layout(folderId, root)
-            val text = pickText(audio, lay.second)
+            val text = pickText(audio, lay.second, root)
             if (text != null) {
                 textName = text.name
                 raw = contentResolver.openInputStream(uri(text, root))!!.bufferedReader().use { it.readText() }
@@ -1457,18 +1457,20 @@ class MainActivity : Activity() {
     private fun vocabulary(body: LinearLayout) {
         val pool = reviewPool()
         if (pool.isNotEmpty()) card(body, R.drawable.ic_cap, "Flashcards",
-            "${minOf(10, pool.size)} of ${pool.size} words · " + (if (filter == 0) "levels 1–4" else "level $filter"), "Start") { startReview() }
+            "${minOf(10, pool.size)} of ${pool.size} words · " + (when (levels.size) { 0 -> "levels 1–4"; 1 -> "level ${levels.first()}"; else -> "levels " + levels.sorted().joinToString(", ") }), "Start") { startReview() }
         body.addView(row(*(0..5).map { n ->
-            label(if (n == 0) "All" else "$n", 14f, if (n == filter) green else muted).apply {
+            val on = if (n == 0) levels.isEmpty() else n in levels
+            label(if (n == 0) "All" else "$n", 14f, if (on) green else muted).apply {
                 gravity = Gravity.CENTER; setPadding(0, 24, 0, 24)
-                if (n == filter) background = round(soft)
-                setOnClickListener { filter = n; browse() }
+                if (on) background = round(soft)
+                // a level is switched on or off on its own, so several can be studied together; All clears them
+                setOnClickListener { levels = if (n == 0) emptySet() else if (n in levels) levels - n else levels + n; browse() }
             }
         }.toTypedArray()))
         val words = saved.keys().asSequence().toList().sorted()
-            .filter { filter == 0 || saved.getJSONObject(it).optInt("level", 1) == filter }
+            .filter { levels.isEmpty() || saved.getJSONObject(it).optInt("level", 1) in levels }
         if (words.isEmpty()) body.addView(label("No saved words here yet.", 14f, muted))
-        if (words.size > 200) body.addView(label("Showing 200 of ${words.size}. Pick a level to narrow it.", 14f, muted))
+        if (words.size > 200) body.addView(label("Showing 200 of ${words.size}. Pick fewer levels to narrow it.", 14f, muted))
         else body.addView(label("${words.size} words", 14f, muted))
         for (w in words.take(200)) {
             val o = saved.getJSONObject(w)
@@ -1476,7 +1478,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---- flashcards: a short round over the words behind the level filter above
+    // ---- flashcards: a short round over the words behind the level filters above
     private var deck = mutableListOf<String>()                  // words still to get right in this round
     private var missed = mutableSetOf<String>()                 // words answered "Again" at least once this round
     private var cardsTotal = 0
@@ -1484,10 +1486,10 @@ class MainActivity : Activity() {
     private var reviewing = false
     private var revealed = false
 
-    // All = the words being learned (levels 1-4); a level filter reviews exactly that level
+    // All = the words being learned (levels 1-4); picked levels review exactly those
     private fun reviewPool() = saved.keys().asSequence().filter {
         val n = saved.getJSONObject(it).optInt("level", 1)
-        if (filter == 0) n in 1..4 else n == filter
+        if (levels.isEmpty()) n in 1..4 else n in levels
     }.toList()
 
     private fun startReview() {
@@ -1601,11 +1603,24 @@ class MainActivity : Activity() {
     private fun uri(d: Doc, root: Uri = tree!!) = DC.buildDocumentUriUsingTree(root, d.id)
 
     // the text file that goes with a lesson's audio (srt/vtt first, then txt, then json)
-    private fun pickText(audio: Doc, texts: List<Doc>): Doc? {
+    private fun pickText(audio: Doc, texts: List<Doc>, root: Uri = tree!!): Doc? {
         val want = plain(audio.name.dropLast(4))
         val order = listOf("srt", "vtt", "txt", "json")
         return texts.filter { plain(it.name.substringBeforeLast('.')).startsWith(want) && it.name.substringAfterLast('.').lowercase() in order }
             .minWithOrNull(compareBy({ plain(it.name.substringBeforeLast('.')) != want }, { order.indexOf(it.name.substringAfterLast('.').lowercase()) }, { it.name.length }))
+            ?: texts.firstOrNull { it.name.endsWith(".json", true) && plain(namedAudio(it, root)) == plain(audio.name) }
+    }
+
+    // the audio file a JSON lesson asks for in its "audio" field (its name only), or "". Each file is read once.
+    private val audioNames = java.util.concurrent.ConcurrentHashMap<String, String>()
+    private fun namedAudio(text: Doc, root: Uri): String {
+        val ck = "$root|${text.id}"
+        audioNames[ck]?.let { return it }
+        return try {
+            val raw = contentResolver.openInputStream(uri(text, root))!!.bufferedReader().use { it.readText() }.removePrefix("\uFEFF")
+            val name = try { JSONObject(raw).optString("audio").substringAfterLast('/') } catch (e: org.json.JSONException) { "" }
+            name.also { audioNames[ck] = it }
+        } catch (e: Exception) { "" }                           // unreadable for now: try again next time
     }
     private fun isPlain(text: Doc?) = text?.name?.substringAfterLast('.')?.lowercase() in listOf("json", "txt")
 
@@ -1784,6 +1799,7 @@ class MainActivity : Activity() {
     //   {"passages":[{"text":"…\n\n…"}]}      each passage's "text"; blank lines split paragraphs
     //   {"stories":[{"paragraphs":["…"]}]}     each paragraph string
     //   {"paragraphs":[{"en":"…","pt":null}]}  the "en" side of each paragraph
+    //   {"lines":[{"en":"…","pt":"…"}]}        unit lessons: the "en" side of each line, in order
     // Stray scanner tokens such as "wYzN3IjN4kjM" are dropped, and paragraphs left empty are skipped.
     private fun parseJson(raw: String): List<Line> {
         val out = mutableListOf<String>()
@@ -1794,7 +1810,7 @@ class MainActivity : Activity() {
             when (v) {
                 is String -> add(v)
                 is JSONArray -> for (i in 0 until v.length()) walk(v.opt(i))
-                is JSONObject -> for (k in listOf("passages", "stories", "paragraphs", "text", "en")) if (v.has(k)) { walk(v.opt(k)); break }
+                is JSONObject -> for (k in listOf("passages", "stories", "paragraphs", "lines", "text", "en")) if (v.has(k)) { walk(v.opt(k)); break }
             }
         }
         try { walk(org.json.JSONTokener(raw.removePrefix("\uFEFF")).nextValue()) } catch (e: Exception) { toast("Can't read this JSON file.") }

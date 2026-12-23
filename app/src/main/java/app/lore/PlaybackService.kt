@@ -55,7 +55,7 @@ class PlaybackService : Service() {
             val channel = NotificationChannel(CHANNEL, "Playback", NotificationManager.IMPORTANCE_LOW).apply { setShowBadge(false) }
             getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
         }
-        session = MediaSession(this, "Lore Companion").apply {
+        session = MediaSession(this, "COMPANION").apply {
             setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS)
             setCallback(callback)
             packageManager.getLaunchIntentForPackage(packageName)?.let {
@@ -144,7 +144,7 @@ class PlaybackService : Service() {
         val playing = Playback.playing
         val b = if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, CHANNEL) else Notification.Builder(this)
         b.setSmallIcon(R.drawable.ic_mic)
-            .setContentTitle(Playback.title.ifEmpty { "Lore Companion" })
+            .setContentTitle(Playback.title.ifEmpty { "COMPANION" })
             .setContentText(Playback.subtitle)
             .setOnlyAlertOnce(true).setShowWhen(false)
             .setVisibility(Notification.VISIBILITY_PUBLIC)

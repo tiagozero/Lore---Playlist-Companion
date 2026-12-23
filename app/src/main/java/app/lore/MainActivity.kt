@@ -71,7 +71,6 @@ class MainActivity : Activity() {
         return found.take(6).joinToString(", ")
     }
     private val fonts = listOf("Sans" to Typeface.SANS_SERIF, "Serif" to Typeface.SERIF, "Mono" to Typeface.MONOSPACE)
-    private val stack = mutableListOf<Pair<String, String>>()   // folder id, name
     private var player: MediaPlayer?                            // the player lives in Playback, so it outlives this screen
         get() = Playback.player
         set(v) { Playback.player = v }
@@ -145,21 +144,16 @@ class MainActivity : Activity() {
         catch (e: Throwable) { showCrash(android.util.Log.getStackTraceString(e)) }
     }
 
-    // opening screen: the LORE logo on black, COMPANION at the bottom. It only lies over the real screen for 2.5 s.
+    // opening screen: the logo on its dark background. It only lies over the real screen for 2.5 s.
     private fun splashCover() {
         try {
             val decor = window.decorView as ViewGroup
             val bars = window.statusBarColor to window.navigationBarColor
-            val cover = FrameLayout(this).apply { setBackgroundColor(Color.BLACK); isClickable = true }
+            val cover = FrameLayout(this).apply { setBackgroundColor(Color.parseColor("#171715")); isClickable = true }
             cover.addView(ImageView(this).apply { setImageResource(R.drawable.ic_logo); scaleType = ImageView.ScaleType.FIT_CENTER },
-                FrameLayout.LayoutParams(dp(270), dp(97), Gravity.CENTER))
-            cover.addView(label("COMPANION", 13f, muted).apply {
-                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-                letterSpacing = 0.42f
-                setPadding((0.42f * textSize).toInt(), 0, 0, 0)  // balances the space after the last letter
-            }, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(56) })
-            window.statusBarColor = Color.BLACK
-            window.navigationBarColor = Color.BLACK
+                FrameLayout.LayoutParams(dp(270), dp(61), Gravity.CENTER))
+            window.statusBarColor = Color.parseColor("#171715")
+            window.navigationBarColor = Color.parseColor("#171715")
             decor.addView(cover, ViewGroup.LayoutParams(-1, -1))
             handler.postDelayed({
                 try { decor.removeView(cover); window.statusBarColor = bars.first; window.navigationBarColor = bars.second } catch (e: Exception) {}
@@ -170,7 +164,7 @@ class MainActivity : Activity() {
     // what went wrong the last time, with a way to copy it and a way to carry on
     private fun showCrash(text: String) {
         val box = column().apply { setBackgroundColor(Color.BLACK); setPadding(dp(18), dp(40), dp(18), dp(18)) }
-        box.addView(label("LORE closed unexpectedly", 20f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
+        box.addView(label("COMPANION closed unexpectedly", 20f, ink).apply { typeface = Typeface.DEFAULT_BOLD })
         box.addView(label("Copy this text and send it, so it can be fixed.", 13f, muted).apply { setPadding(0, dp(6), 0, dp(12)) })
         val details = label(text.take(6000), 11f, muted).apply { typeface = Typeface.MONOSPACE; setTextIsSelectable(true) }
         box.addView(ScrollView(this).apply { addView(details) }, LinearLayout.LayoutParams(-1, 0, 1f))
@@ -181,7 +175,7 @@ class MainActivity : Activity() {
         box.addView(LinearLayout(this).apply {
             addView(button("Copy") {
                 (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager)
-                    .setPrimaryClip(android.content.ClipData.newPlainText("LORE crash", text))
+                    .setPrimaryClip(android.content.ClipData.newPlainText("COMPANION crash", text))
                 toast("Copied")
             }, LinearLayout.LayoutParams(0, -2, 1f).apply { rightMargin = dp(6) })
             addView(button("Continue") { prefs.edit().remove("crash").apply(); recreate() }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(6) })
@@ -218,8 +212,7 @@ class MainActivity : Activity() {
     // Android closed this screen while the lesson kept playing: show it again without restarting the audio
     private fun pickUp(): Boolean {
         val e = prefs.obj("last").optJSONObject("item") ?: return false
-        val root = mainTree ?: return false
-        stack.clear(); stack.add(DC.getTreeDocumentId(root) to "Lessons")
+        if (mainTree == null) return false
         openSaved(e, e.getJSONArray("folder").optJSONArray(0)?.optString(1) == "Playlists", true)
         return player != null
     }
@@ -232,7 +225,6 @@ class MainActivity : Activity() {
         else if (selLine >= 0) closeTip()
         else if (player != null) { close(); browse() }
         else if (tab == 1 && openList != null) { openList = null; browse() }
-        else if (tab == 0 && homeView == 3 && stack.size > 1) { stack.removeAt(stack.lastIndex); browse() }
         else if (tab == 0 && homeView != 0) { homeView = 0; browse() }
         else if (tab != 0) { tab = 0; browse() }
         else super.onBackPressed()
@@ -245,7 +237,6 @@ class MainActivity : Activity() {
 
     private fun open(uri: Uri) {
         tree = uri
-        stack.clear(); stack.add(DC.getTreeDocumentId(uri) to "Lessons")
         browse()
     }
 
@@ -376,6 +367,28 @@ class MainActivity : Activity() {
         prefs.edit().putInt("goal", minutes).apply()
         toast("Daily goal: $minutes minutes")
         browse()
+    }
+
+    private val appVersion = "1.0.0"                            // keep in step with versionName in AndroidManifest.xml
+
+    private fun aboutDialog() {
+        val box = column().apply { setPadding(dp(24), dp(4), dp(24), dp(12)) }
+        box.addView(label("Version $appVersion", 13f, muted))
+        box.addView(label("COMPANION helps you learn a language by listening to lessons and reading along, with your own audio and text files.", 15f, ink).apply { setPadding(0, dp(8), 0, 0) })
+        fun part(title: String, text: String) {
+            box.addView(label(title, 15f, green).apply { typeface = Typeface.DEFAULT_BOLD; setPadding(0, dp(16), 0, dp(4)) })
+            box.addView(label(text, 14f, ink))
+        }
+        part("Lessons", "Choose your lessons folder. A lesson is an MP3 with its text (SRT, VTT, TXT or JSON). Library lists every lesson in one place. Home shows today's listening and what you have in progress, and My History keeps the finished ones.")
+        part("Listening and reading", "Play, pause, skip 10 seconds and change the speed. With timed text (SRT or VTT) the text follows the audio and you can repeat a line. Audio keeps playing with the screen off.")
+        part("Words", "Tap a word to see its meaning and save it with a level from 1 (new) to 5 (known), or ignore it. Saved words are highlighted in your lessons.")
+        part("Vocabulary and flashcards", "Filter your words by one or more levels and review them in rounds of up to 10 cards. Good moves a word up one level (levels 1 to 4); Again brings it back.")
+        part("Playlists", "Add playlist folders, then play them in order or at random, repeating each audio as often as you like.")
+        part("Goals and stats", "Set a daily listening goal and follow your time, finished lessons and streak.")
+        part("Appearance and backup", "Pick a theme and text settings. Export your words and positions, or your stats, and import them again.")
+        AlertDialog.Builder(this).setTitle("About Companion")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Close", null).show()
     }
 
     private fun themeDialog() {
@@ -861,6 +874,7 @@ class MainActivity : Activity() {
     }
 
     private fun browse() {
+        keepLibraryPlace()
         posCache = null; wordCounts = null; libToken++            // fresh numbers for this screen
         tree = mainTree
         val body = column().apply { setPadding(dp(18), dp(8), dp(18), dp(8)) }
@@ -882,7 +896,7 @@ class MainActivity : Activity() {
                 card(body, R.drawable.ic_settings, "Text settings", "${fonts[fontIndex()].first} · size ${prefs.getInt("size", 24)} · Midnight spacing ${"%.2f".format(midnightSpacing())}×", "") { fontDialog() }
                 card(body, R.drawable.ic_stats, "Daily goal", "${goalMinutes()} minutes of listening per day", "") { goalDialog() }
                 card(body, R.drawable.ic_settings, "Theme", themes[chosenTheme] + (if (chosenTheme == 3) " · text settings are under Aa in the lesson" else " · JSON and TXT lessons always use Lithium"), "") { themeDialog() }
-                body.addView(label("v33", 12f, muted))
+                card(body, R.drawable.ic_book, "About Companion", "Version $appVersion · what the app does", "") { aboutDialog() }
             }
         }
         val root = column()
@@ -897,7 +911,8 @@ class MainActivity : Activity() {
         } else {
             root.addView(titleView.apply { setPadding(dp(18), dp(18), dp(18), dp(8)) })
         }
-        root.addView(ScrollView(this).apply { addView(body) }, LinearLayout.LayoutParams(-1, 0, 1f))
+        val content = if (tab == 0 && homeView == 3 && tree != null) library() else ScrollView(this).apply { addView(body) }
+        root.addView(content, LinearLayout.LayoutParams(-1, 0, 1f))
         root.addView(View(this).apply { setBackgroundColor(edge) }, LinearLayout.LayoutParams(-1, dp(1)))
         val icons = listOf(R.drawable.ic_nav_home, R.drawable.ic_nav_playlist, R.drawable.ic_nav_vocab, R.drawable.ic_nav_stats, R.drawable.ic_nav_settings)
         root.addView(row(*icons.mapIndexed { i, res ->
@@ -921,11 +936,6 @@ class MainActivity : Activity() {
             card(body, R.drawable.ic_cap, "Lessons folder", "Choose it to start", "") {
                 startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 1)
             }
-            return
-        }
-        if (homeView == 3) {                                     // Library on its own page
-            card(body, R.drawable.ic_home, "Home", "Go back", "Back") { homeView = 0; browse() }
-            library(body)
             return
         }
         if (homeView != 0) {                                     // one section on its own page
@@ -1014,35 +1024,102 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
             addView(chip("My History") { homeView = 2; browse() }, LinearLayout.LayoutParams(-2, dp(40)).apply { rightMargin = dp(8) })
             addView(chip("Library") {
-                while (stack.size > 1) stack.removeAt(stack.lastIndex)   // Library always opens at the top folder
+                libAt = 0; libTop = 0; libList = null                  // opened from Home: start at the top
                 homeView = 3; browse()
             }, LinearLayout.LayoutParams(-2, dp(40)))
         }
     }
 
-    // the lessons folder, one level at a time. The page appears at once; the listing is read in the background.
-    private fun library(body: LinearLayout) {
-        if (stack.size > 1) card(body, R.drawable.ic_cap, stack.last().second, "Go up one folder", "Back") {
-            stack.removeAt(stack.lastIndex); browse()
+    // ---- Library: every lesson from the lessons folder and the playlist folders, merged into one list
+    private class Item(val doc: Doc, val folder: List<Pair<String, String>>, val root: Uri, val plain: Boolean)
+    private var libItems: Pair<String, List<Item>>? = null       // last scan and the folders it came from, shown while rescanning
+    private var libList: ListView? = null
+    private var libAt = 0                                       // where the list was scrolled to
+    private var libTop = 0
+
+    private fun keepLibraryPlace() {
+        val l = libList?.takeIf { it.isAttachedToWindow && it.count > it.headerViewsCount } ?: return
+        libAt = l.firstVisiblePosition
+        libTop = (l.getChildAt(0)?.top ?: 0) - l.paddingTop
+    }
+
+    // walks every folder. Runs off the main thread. A file reached twice (a playlist folder inside the lessons folder) is listed once.
+    private fun scanLessons(main: Uri, playlistFolders: List<String>): List<Item> {
+        val out = mutableListOf<Item>()
+        val files = HashSet<String>()
+        val visited = HashSet<String>()
+        fun walk(root: Uri, id: String, folder: List<Pair<String, String>>, playlist: Boolean, depth: Int) {
+            if (depth > 12 || !visited.add("$root|$id")) return
+            try {
+                val (audios, texts) = layout(id, root)
+                for (d in audios) if (files.add("${root.authority}|${d.id}"))
+                    out.add(Item(d, folder, root, isPlain(pickText(d, texts, root))))
+                for (dir in children(id, root).filter { it.dir && plain(it.name) !in reserved }) {
+                    // same folder chains as before, so saved progress is found again
+                    val chain = if (playlist && depth == 0) listOf(folder[0], dir.id to dir.name) else folder + (dir.id to dir.name)
+                    walk(root, dir.id, chain, playlist, depth + 1)
+                }
+            } catch (e: Exception) { }                           // one bad folder must not hide the others
         }
-        val folder = stack.toList()
-        val root = tree ?: return
+        walk(main, DC.getTreeDocumentId(main), listOf(DC.getTreeDocumentId(main) to "Lessons"), false, 0)
+        for (saved in playlistFolders) try {
+            val root = Uri.parse(saved)
+            val id = DC.getTreeDocumentId(root)
+            walk(root, id, listOf(id to "Playlists", id to folderName(root)), true, 0)
+        } catch (e: Exception) { }
+        return out
+    }
+
+    // The page appears at once, with the last scan if there is one; the folders are read again in the background.
+    private fun library(): ListView {
+        val main = mainTree!!
+        val lists = folders()
+        val from = "$main $lists"
         val token = libToken
-        val wait = label("Loading…", 14f, muted).apply { setPadding(0, dp(6), 0, 0) }
-        body.addView(wait)
+        var items = libItems?.takeIf { it.first == from }?.second
+        val head = column()
+        card(head, R.drawable.ic_home, "Home", "Go back", "Back") { homeView = 0; browse() }
+        val status = label("", 14f, muted).apply { setPadding(0, 0, 0, dp(10)) }
+        head.addView(status)
+        fun describe() {
+            val n = items?.size
+            status.text = when (n) { null -> "Loading…"; 0 -> "No lessons found."; 1 -> "1 lesson"; else -> "$n lessons" }
+        }
+        val rows = object : BaseAdapter() {
+            override fun getCount() = items?.size ?: 0
+            override fun getItem(i: Int) = items!![i]
+            override fun getItemId(i: Int) = i.toLong()
+            override fun getView(i: Int, old: View?, parent: ViewGroup): View {
+                val box = (old as? LinearLayout)?.apply { removeAllViews() } ?: column()
+                val e = items!![i]
+                lessonCard(box, path(e.folder, e.doc.name), e.doc.name, e.plain, {}) {
+                    keepLibraryPlace()
+                    tree = e.root; fromPlaylist = false; openLesson(e.doc, e.folder)
+                }
+                return box
+            }
+        }
+        val view = ListView(this).apply {
+            divider = null
+            selector = android.graphics.drawable.ColorDrawable(Color.TRANSPARENT)
+            setPadding(dp(18), dp(8), dp(18), dp(8)); clipToPadding = false
+            addHeaderView(head, null, false)
+            adapter = rows
+            if (items != null) setSelectionFromTop(libAt, libTop)
+        }
+        libList = view
+        describe()
         Thread {
-            val (here, hereTexts) = try { layout(folder.last().first, root) } catch (e: Throwable) { emptyList<Doc>() to emptyList<Doc>() }
-            val dirs = try { children(folder.last().first, root).filter { it.dir && plain(it.name) !in reserved } } catch (e: Throwable) { emptyList<Doc>() }
-            val plains = here.associate { it.id to isPlain(pickText(it, hereTexts, root)) }
+            val found = scanLessons(main, lists)
             runOnUiThread {
                 if (token != libToken || isFinishing) return@runOnUiThread
-                body.removeView(wait)
-                for (d in dirs + here) {
-                    if (d.dir) card(body, R.drawable.ic_cap, d.name, "Folder", "") { stack.add(d.id to d.name); browse() }
-                    else lessonCard(body, path(folder, d.name), d.name, plains[d.id] == true, {            }) { fromPlaylist = false; openLesson(d, folder) }
-                }
+                fun same(a: List<Item>, b: List<Item>) = a.size == b.size &&
+                    a.indices.all { a[it].root == b[it].root && a[it].doc.id == b[it].doc.id && a[it].doc.name == b[it].doc.name && a[it].plain == b[it].plain }
+                libItems = from to found
+                if (items?.let { same(it, found) } != true) { items = found; rows.notifyDataSetChanged(); describe() }
             }
         }.start()
+        return view
     }
 
     // ---- opening a lesson: the screen answers at once, the slow parts run in the background
@@ -1131,7 +1208,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle("Export")
             .setItems(arrayOf("Data  (words and positions)", "Stats  (time and lessons)")) { _, i ->
                 exportStats = i == 1
-                val name = if (i == 1) "lore-companion-stats-${dayFormat.format(java.util.Date())}.json" else "lore-companion-data.json"
+                val name = if (i == 1) "companion-stats-${dayFormat.format(java.util.Date())}.json" else "companion-data.json"
                 startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/json")
                     .putExtra(Intent.EXTRA_TITLE, name), 2)
             }.setNegativeButton("Cancel", null).show()
@@ -1656,7 +1733,7 @@ class MainActivity : Activity() {
             }
             player = p
             Playback.title = stem
-            baseSubtitle = key.substringBeforeLast('/', "").substringAfterLast('/').ifEmpty { "Lore Companion" }
+            baseSubtitle = key.substringBeforeLast('/', "").substringAfterLast('/').ifEmpty { "COMPANION" }
             Playback.subtitle = baseSubtitle + queueSuffix()
             Playback.stepLine = { d -> step(d) }
             Playback.service?.update()
@@ -2739,7 +2816,7 @@ class MainActivity : Activity() {
                 }
                 3 -> {
                     val json = JSONObject(contentResolver.openInputStream(u)!!.bufferedReader().use { it.readText() })
-                    require(json.optString("format") in listOf("lore-player", "lore-player-stats")) { "not a Lore Companion backup" }
+                    require(json.optString("format") in listOf("lore-player", "lore-player-stats")) { "not a COMPANION backup" }
                     // merge: for each word and lesson, the newer entry wins
                     for (name in listOf("words", "pos")) {
                         val mine = prefs.obj(name)
